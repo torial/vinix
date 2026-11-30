@@ -55,10 +55,11 @@ fn test_bad_magic_and_header_are_refused() {
 // did not parse, the wrong-size refusals below would prove nothing.
 fn test_wrongly_sized_tlvs_are_refused() {
 	// kind, correct payload size
-	for pair in [[u32(18), 4], [22, 12], [23, 4], [27, 4], [29, 8], [30, 8], [31, 4], [32, 4], [36, 12],
-		[7, 0], [6, 4]] {
-		kind := pair[0]
-		good_size := pair[1]
+	kinds := [u32(18), 22, 23, 27, 29, 30, 31, 32, 36, 7, 6]
+	sizes := [u32(4), 12, 4, 4, 8, 8, 4, 4, 12, 0, 4]
+	for index in 0 .. kinds.len {
+		kind := kinds[index]
+		good_size := sizes[index]
 		mut ok_img := fixture_header(0x11000500)
 		mut payload := []u8{len: int(good_size)}
 		// Values that are individually legal for their type.

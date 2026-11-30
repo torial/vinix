@@ -22,10 +22,10 @@ fn main() {
 	work := os.join_path(os.temp_dir(), 'vinix-iwm-${os.getpid()}')
 	os.mkdir_all(work) or { panic(err) }
 	defer { os.rmdir_all(work) or {} }
-	for name in ['firmware.v'] {
+	for name in ['firmware.v', 'regs.v', 'nic.v', 'boot.v'] {
 		os.cp(root + '/kernel/dev/iwm/' + name, work + '/' + name) or { panic(err) }
 	}
-	for name in ['fixture.v', 'firmware_test.v'] {
+	for name in ['fixture.v', 'firmware_test.v', 'fake_card.v', 'boot_test.v'] {
 		os.cp(root + '/tests/iwm/' + name, work + '/' + name) or { panic(err) }
 	}
 	os.write_file(work + '/v.mod', "Module { name: 'iwm_fixture' }") or { panic(err) }
