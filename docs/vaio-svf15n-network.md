@@ -96,3 +96,23 @@ the new drivers work on real silicon and must not be reported as if they do.
 - Can the owner boot an ISO from USB on the Vaio, and is a cable and router
   port available for the Ethernet test?
 - Which release did the owner install from?
+
+## Progress
+
+- **M2a, firmware container parser: done on the host.** `kernel/dev/iwm/firmware.v`
+  parses Intel TLV microcode images with borrowed views and strict size,
+  repeat and limit checks. `v run tests/iwm/run.v` runs synthetic tests (every
+  proper prefix refused or unusable, wrong-size and repeated TLVs, forged
+  length fields, limits). Set `VINIX_IWM_UCODE=<path to iwlwifi-7260-17.ucode>`
+  to also run the real image: it parses, and its three images (regular, init,
+  wowlan) each hold 3 sections totalling 262,176 bytes, 26 command versions,
+  matching a separate TLV dump made with a different program. The runner
+  prints a NOTE when that control is not run, because a passing V test is
+  silent. The firmware binary is not committed (Intel licence: unmodified
+  redistribution with the notice; no disassembly).
+- Facts the loader will need: sections load at the device offsets in the
+  image; offset `0xffffcccc` marks the boundary between the two embedded CPUs
+  (a separator, not a load address); the image's header version word is only
+  `0x11`, so the version to display is the FW_VERSION record (17.0xbfb58538).
+- Not done: everything that touches the card. No driver code is imported by
+  the kernel yet, so this commit changes no kernel behaviour.
