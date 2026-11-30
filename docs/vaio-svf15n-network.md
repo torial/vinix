@@ -7,12 +7,13 @@ Vinix installed on the machine and no Windows or Linux boot media available.
 
 | Part | Evidence | Confidence |
 |---|---|---|
-| Wi-Fi: Intel Wireless-N 7260 (`7260HMW BN`), half-size mini PCIe, 2x2 802.11a/b/g/n, PCI `8086:08b1` or `08b2` | Label on the card, read by the owner | high for the part; PCI ID from memory, not yet read from the machine |
-| Ethernet: Realtek RTL8168/8111 | [vaiolibrary Fit 15](https://vaiolibrary.com/Fit_15), a series page, not this unit | medium. Some HM76-era laptops carry RTL8101/8106 (`10ec:8136`), which is a different driver path |
-| Silicon revision of the Ethernet chip (TxConfig XID) | not read | unknown |
+| Wi-Fi: Intel Wireless-N 7260 (`7260HMW BN`), half-size mini PCIe, 2x2 802.11a/b/g/n, PCI `8086:08b1` at `02:00.0` | Label on the card, and the PCI ID read from the running machine (M0, 2026-11-29) | confirmed |
+| Ethernet: Realtek `10ec:8168` at `03:00.0`, TxConfig `53900d00` = XID `0x509` (RTL8168GU, MAC version 42) | `/proc/bootlog` on `iso-2026-11-28`, M0 | confirmed. Already supported by `rtl8169`; the log ends `link down; waiting for carrier before DHCP` (no cable plugged in) |
+| Platform | host bridge `8086:0a04`, graphics `8086:0a16`, Lynx Point-LP PCH `9c..`: Haswell ULT, not the HM76 (Ivy Bridge) chipset a series page listed | confirmed |
 
-The Vaio's Ethernet may already be supported or may be rejected by the
-revision filter, depending on that XID. Nothing below assumes either.
+M0 is done: the Ethernet revision is one `rtl8169` already drives, so the
+remaining Ethernet work is a cable test, not code. The Wi-Fi card is
+confirmed. Milestones M0 and M1 below are kept for the record.
 
 ## What already exists upstream (checked on `origin/master` 0564d5c1a)
 
