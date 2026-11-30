@@ -43,6 +43,7 @@ import dev.ahci
 import dev.e1000
 import dev.rtl8169
 import dev.ath10k
+import dev.iwm
 import dev.hda
 import dev.random
 import dev.mouse
@@ -199,6 +200,7 @@ fn kmain_thread() {
 	ntsync.initialise()
 	// Firmware-backed Wi-Fi probes after the initramfs and devtmpfs exist.
 	ath10k.initialise()
+	iwm.initialise()
 	procdev.initialise()
 	pty.initialise()
 	fbdev.initialise()

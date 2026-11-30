@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: ISC
+// Attaches the Intel 7260 bring-up code to Vinix's PCI layer. For now it does
+// one thing: start the card, run the firmware's INIT image to "alive", log what
+// happened to /proc/bootlog, and put the card back to sleep. It joins no
+// network and attaches no interface, so it cannot disturb the wired one.
+@[has_globals]
+module iwm
+
+import devcore
+import dma
+import fwload
+import memory
+import x86.kio
+
+const firmware_names = ['intel/iwlwifi/iwlwifi-7260-17.ucode', 'iwlwifi-7260-17.ucode']
+
+__global (
+	card_device &devcore.Device = unsafe { nil }
+	card_regs   u64
+	card_pool   dma.Buffer
+	card_nic    Nic
+	card_image  &fwload.Image = unsafe { nil }
+)
+
+fn bus_read(_ voidptr, offset u32) u32 { return kio.mmin[u32](unsafe { &u32(card_regs + offset) }) }
+
+fn bus_write(_ voidptr, offset u32, value u32) {
+	kio.mmout[u32](unsafe { &u32(card_regs + offset) }, value)
+}
+
+fn bus_write8(_ voidptr, offset u32, value u8) {
+	kio.mmout[u8](unsafe { &u8(card_regs + offset) }, value)
+}
+
+fn bus_clock(_ voidptr) u64 { return devcore.now_ns() }
+
+// Long waits yield the CPU; short ones spin.
+fn bus_delay(_ voidptr, us u32) {
+	if us >= 1000 {
+		devcore.sleep_ms(u64(us / 1000))
+	} else {
+		devcore.stall(u64(us) * 1000)
+	}
+}
+
+fn bus_barrier() {
+	asm volatile amd64 { mfence ; ; ; memory }
+}
+
+fn card_matches(dev &devcore.Device) bool {
+	return dev.bus == .pci && dev.vendor == 0x8086 && (dev.device == 0x08b1 || dev.device == 0x08b2)
+}
+
+pub fn initialise() {
+	devcore.register_driver(devcore.Driver{
+		name:     'iwm'
+		bus:      .pci
+		matches:  card_matches
+		probe:    card_probe
+		remove:   card_remove
+		shutdown: card_shutdown
+	}) or {}
+}
+
+fn stage_name(s Stage) &char {
+	return match s {
+		.idle { c'idle (card never became ready)' }
+		.hardware_ready { c'hardware ready, before power-up' }
+		.apm_started { c'powered up, before ring setup' }
+		.nic_initialised { c'rings set up, before/while uploading firmware' }
+		.firmware_uploaded { c'firmware uploaded, before releasing the CPU' }
+		.cpu_released { c'CPU released, waiting for alive' }
+		.alive { c'alive' }
+	}
+}
+
+fn failure_name(f Failure) &char {
+	return match f {
+		.none { c'none' }
+		.not_ready { c'card never reported NIC ready' }
+		.clock_timeout { c'MAC clock did not stabilise' }
+		.nic_lock_timeout { c'card would not wake for register access' }
+		.out_of_memory { c'DMA pool too small' }
+		.firmware_unusable { c'firmware image unusable' }
+		.chunk_timeout { c'firmware chunk DMA never completed' }
+		.alive_timeout { c'firmware released but never answered' }
+		.alive_bad_status { c'firmware answered with a failure status' }
+		.hardware_error { c'card flagged a hardware or firmware error' }
+	}
+}
+
+fn report(nic &Nic) {
+	if nic.stage == .alive {
+		C.kprintf(c'iwm: INIT firmware alive: status %04llx, %llu section(s), %llu chunk(s), %llu bytes; error table %08llx, log table %08llx, scheduler %08llx, %llu other notification(s)\n',
+			u64(nic.alive_status), u64(nic.sections_loaded), u64(nic.chunks_loaded),
+			u64(nic.bytes_loaded), u64(nic.error_table), u64(nic.log_table),
+			u64(nic.sched_base), u64(nic.notifications))
+		return
+	}
+	C.kprintf(c'iwm: startup FAILED: %s; last stage: %s\n', failure_name(nic.failure),
+		stage_name(nic.stage))
+	C.kprintf(c'iwm: at failure CSR_INT=%08llx FH_INT=%08llx GP_CNTRL=%08llx RESET=%08llx TX_STATUS=%08llx; loaded %llu section(s), %llu chunk(s); alive status %04llx, notifications %llu (last code %02llx)\n',
+		u64(nic.snap_int), u64(nic.snap_fh_int), u64(nic.snap_gp), u64(nic.snap_reset),
+		u64(nic.snap_tx_sts), u64(nic.sections_loaded), u64(nic.chunks_loaded),
+		u64(nic.alive_status), u64(nic.notifications), u64(nic.last_notification))
+}
+
+fn load_firmware() ?Firmware {
+	for name in firmware_names {
+		card_image = fwload.request(name) or { continue }
+		fw := parse_firmware(Blob{ data: card_image.data, len: u32(card_image.size) }) or {
+			C.kprintf(c'iwm: %.*s is not a usable microcode image\n', i32(name.len), name.str)
+			fwload.release(card_image)
+			card_image = unsafe { nil }
+			return none
+		}
+		C.kprintf(c'iwm: firmware %.*s: version %llu.%08llx, %llu byte(s), %llu TLV(s) skipped\n',
+			i32(name.len), name.str, u64(fw.fw_major), u64(fw.fw_minor), card_image.size,
+			u64(fw.skipped_tlvs))
+		return fw
+	}
+	C.kprintf(c'iwm: no microcode found; install iwlwifi-7260-17.ucode under /lib/firmware (intel/iwlwifi/)\n')
+	return none
+}
+
+fn card_probe(mut dev devcore.Device) bool {
+	if card_device != unsafe { nil } { return false }
+	C.kprintf(c'iwm: PCI %llx:%llx.%llx Intel Wireless 7260 8086:%04llx\n', u64(dev.pci.bus),
+		u64(dev.pci.slot), u64(dev.pci.function), u64(dev.device))
+	pm := dev.pci.capability(1)
+	if pm != 0 {
+		control := dev.pci.read[u16](u32(pm) + 4)
+		if control & 3 != 0 {
+			dev.pci.write[u16](u32(pm) + 4, control & ~u16(0x8103))
+			devcore.sleep_ms(10)
+		}
+	}
+	// Memory decoding and bus mastering on; legacy interrupts off, because
+	// this driver polls.
+	dev.pci.update_command(5, 2 | (u16(1) << 10))
+	bar := dev.pci.get_bar(0)
+	if !bar.is_mmio || bar.base == 0 || bar.size < 0x2000 || bar.base + bar.size < bar.base {
+		C.kprintf(c'iwm: BAR 0 is not usable memory (base %llx, size %llx)\n', u64(bar.base),
+			u64(bar.size))
+		return false
+	}
+	card_regs = bar.base + memory.get_hhdm_offset()
+	if bar.base + bar.size > 0x100000000 {
+		for page := bar.base & ~u64(4095); page < bar.base + bar.size; page += 4096 {
+			kernel_pagemap.map_page(page + memory.get_hhdm_offset(), page,
+				memory.pte_present | memory.pte_writable | memory.pte_noexec | u64(0x18)) or {
+				return false
+			}
+		}
+	}
+	// ASPM off while the driver polls, and the PCI "retry timeout" byte at
+	// 0x41 cleared, as the reference driver does.
+	pcie := dev.pci.capability(0x10)
+	if pcie != 0 {
+		link := dev.pci.read[u16](u32(pcie) + 0x10)
+		dev.pci.write[u16](u32(pcie) + 0x10, link & ~u16(0x103))
+	}
+	retry := dev.pci.read[u32](0x40)
+	dev.pci.write[u32](0x40, retry & ~u32(0xff00))
+	dma.set_address_bits(mut dev, 32)
+	card_pool = dma.alloc_buffer(mut dev, pool_bytes_needed) or {
+		C.kprintf(c'iwm: could not allocate %llu bytes of DMA memory\n', pool_bytes_needed)
+		return false
+	}
+	card_device = unsafe { dev }
+	fw := load_firmware() or { return true }
+	card_nic = Nic{
+		hw:             Hardware{
+			read:    bus_read
+			write:   bus_write
+			write8:  bus_write8
+			clock:   bus_clock
+			delay:   bus_delay
+			barrier: bus_barrier
+		}
+		pool:           Pool{
+			virt:  unsafe { &u8(card_pool.virt) }
+			bus:   card_pool.bus
+			bytes: card_pool.bytes
+		}
+		host_int_quirk: true
+	}
+	C.kprintf(c'iwm: hardware revision %08llx; starting INIT firmware\n', u64(bus_read(unsafe { nil },
+		csr_hw_rev)))
+	_ = card_nic.boot(&fw, .init)
+	report(&card_nic)
+	card_nic.stop_device()
+	// The image was only borrowed by the parsed views, and nothing runs on the
+	// card now, so let go of it. The binding stays so the card stays owned.
+	fwload.release(card_image)
+	card_image = unsafe { nil }
+	return true
+}
+
+fn card_shutdown(mut dev devcore.Device) {
+	if card_device != unsafe { nil } { card_nic.stop_device() }
+}
+
+fn card_remove(mut dev devcore.Device) {
+	if card_device == unsafe { nil } { return }
+	card_nic.stop_device()
+	dma.free_buffer(mut dev, card_pool)
+	card_pool = dma.Buffer{}
+	if card_image != unsafe { nil } {
+		fwload.release(card_image)
+		card_image = unsafe { nil }
+	}
+	card_device = unsafe { nil }
+}

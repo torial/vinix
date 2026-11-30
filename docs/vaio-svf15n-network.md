@@ -114,5 +114,32 @@ the new drivers work on real silicon and must not be reported as if they do.
   image; offset `0xffffcccc` marks the boundary between the two embedded CPUs
   (a separator, not a load address); the image's header version word is only
   `0x11`, so the version to display is the FW_VERSION record (17.0xbfb58538).
-- Not done: everything that touches the card. No driver code is imported by
-  the kernel yet, so this commit changes no kernel behaviour.
+- **M2b, bring-up to "alive": done against a model, untested on silicon.**
+  `kernel/dev/iwm/{regs,nic,boot}.v` power the card, set up its receive ring,
+  keep-warm page and command-queue ring, upload an image through the flow
+  handler's service channel (one or two chunks of up to 128 KiB per section),
+  release the CPU and wait for the firmware's ALIVE notification (the three
+  layouts, 44/64/68 bytes). Hardware access goes through `Hardware`
+  callbacks; `tests/iwm/fake_card.v` models the registers and DMA engines.
+  Injected faults (card never ready, MAC clock never stable, chunk DMA never
+  completes, CPU released but no answer, bad status, firmware error, oversized
+  section, too-small pool) each end in their own `Failure` with a register
+  snapshot. Deliberately breaking the driver three ways turned the tests red.
+  The model is written from the reference driver's expectations, so a pass
+  shows the driver's logic, not that the real card agrees.
+- **Deviation from the reference, to check first if the card never goes
+  alive:** the loader stops at the CPU1/CPU2 separator section (device offset
+  `0xffffcccc`) and does not write it to the device, as Linux does. OpenBSD
+  writes every section including the separator. Loaded totals for the 7260 image: 2 sections,
+  3 chunks, 262,144 bytes per image.
+- **Interrupts are not used.** Firmware chunk completion and the alive
+  notification are polled from CSR_INT / the receive status area. PCI INTx is
+  disabled in the command register, so a card that does raise its line cannot
+  interrupt the CPU. This assumes CSR_INT latches causes while the mask is
+  set, which is how the reference interrupt handler reads it; it is the
+  likeliest wrong assumption if chunk loading times out on real hardware.
+- `kernel/dev/iwm/platform_amd64.v` attaches to PCI `8086:08b1/08b2`, runs the
+  INIT image to alive once, writes the outcome and register snapshot to
+  `/proc/bootlog`, and puts the card back to sleep. It attaches no network
+  interface. `build-support/iwm/stage.v` stages the pinned firmware (linux-firmware
+  commit 078946281c84, SHA-256 checked) and Intel's licence into the image.
