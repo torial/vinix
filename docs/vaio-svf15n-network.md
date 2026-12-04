@@ -143,3 +143,26 @@ the new drivers work on real silicon and must not be reported as if they do.
   `/proc/bootlog`, and puts the card back to sleep. It attaches no network
   interface. `build-support/iwm/stage.v` stages the pinned firmware (linux-firmware
   commit 078946281c84, SHA-256 checked) and Intel's licence into the image.
+
+## First run on the Vaio (2026-12-03, ISO from release c34a6707 + the code above)
+
+- **Ethernet:** `rtl8169` bound (`TxConfig=53900d00`, MAC version 42), link came
+  up, DHCP lease 192.168.1.211, `RX packets` rose through the boot log. The
+  wired path works on this machine with no code change.
+- **Intel 7260:** found at PCI 2:0.0 (`8086:08b1`), hardware revision `00000144`,
+  firmware parsed (17.bfb58538). Power-up (`apm_init`), NIC lock and ring setup
+  all succeeded on real silicon. The first firmware chunk then timed out:
+  `CSR_INT=0 FH_INT=0 GP_CNTRL=080003c5 RESET=00000101 TX_STATUS=05ff0000`.
+  The service channel (bit 25 of `TX_STATUS`) was the one channel not idle.
+- **Cause:** `platform_amd64.v` called `update_command(5, 2 | 1<<10)`, which
+  clears the I/O and **bus-master** bits and sets only memory decoding. The
+  Atheros driver this line was copied from re-enables bus mastering later; this
+  driver never did, so the card could not read the firmware from host memory.
+  The model did not catch it because it had no bus-master bit. It does now: the
+  rig derives `bus_master` from `pci_command_for_polling`, and a test reproduces
+  the Vaio's failure with it off.
+- **Also changed:** chunk completion is now confirmed by reading the last 16
+  bytes back out of SRAM (after overwriting them with their complement before
+  the transfer, so stale data cannot pass), in addition to the status bits.
+  This removes the "status bits may not latch while masked" risk from the first
+  real success. The log line reports how many chunks were seen by each means.

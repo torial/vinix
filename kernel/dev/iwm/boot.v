@@ -94,6 +94,35 @@ fn (mut n Nic) nic_init() bool {
 	return true
 }
 
+// A chunk is known to be in the card's SRAM when its last bytes are there. The
+// tail is overwritten with the complement of what is expected before the
+// transfer starts, so data left over from an earlier boot cannot pass for it.
+fn (n &Nic) tail_word(data &u8, offset u32) u32 { return n.frame_word(data, offset) }
+
+fn (mut n Nic) poison_tail(dst u32, data &u8, bytes u32) {
+	tail := if bytes >= 16 { u32(16) } else { bytes & ~u32(3) }
+	if tail == 0 || dst & 3 != 0 || bytes & 3 != 0 { return }
+	if !n.nic_lock() { return }
+	n.wr(hbus_targ_mem_waddr, dst + bytes - tail)
+	for i := u32(0); i < tail; i += 4 {
+		n.wr(hbus_targ_mem_wdat, ~n.tail_word(data, bytes - tail + i))
+	}
+	n.nic_unlock()
+}
+
+fn (mut n Nic) tail_in_sram(dst u32, data &u8, bytes u32) bool {
+	tail := if bytes >= 16 { u32(16) } else { bytes & ~u32(3) }
+	if tail == 0 || dst & 3 != 0 || bytes & 3 != 0 { return false }
+	if !n.nic_lock() { return false }
+	n.wr(hbus_targ_mem_raddr, dst + bytes - tail)
+	mut same := true
+	for i := u32(0); i < tail; i += 4 {
+		if n.rd(hbus_targ_mem_rdat) != n.tail_word(data, bytes - tail + i) { same = false }
+	}
+	n.nic_unlock()
+	return same
+}
+
 fn (mut n Nic) ack_fw_load() {
 	n.wr(csr_int, int_bit_fh_tx)
 	n.wr(csr_fh_int_status, fh_int_tx_mask)
@@ -110,6 +139,7 @@ fn (mut n Nic) load_chunk(dst u32, data &u8, bytes u32) bool {
 		return n.fail(.nic_lock_timeout)
 	}
 	n.ack_fw_load()
+	n.poison_tail(dst, data, bytes)
 	if !n.nic_lock() { return n.fail(.nic_lock_timeout) }
 	n.wr(fh_tcsr_tx_config(fh_srvc_chnl), fh_tcsr_tx_config_dma_chnl_pause)
 	n.wr(fh_srvc_sram_addr(fh_srvc_chnl), dst)
@@ -121,9 +151,17 @@ fn (mut n Nic) load_chunk(dst u32, data &u8, bytes u32) bool {
 		fh_tcsr_tx_config_dma_credit_disable | fh_tcsr_tx_config_cirq_host_endtfd)
 	n.nic_unlock()
 	mut done := false
-	for _ in 0 .. 1000 { // one second, looking every millisecond
+	for poll in 0 .. 1000 { // one second, looking every millisecond
 		if n.rd(csr_int) & int_bit_fh_tx != 0 || n.rd(csr_fh_int_status) & fh_int_tx_mask != 0 {
 			done = true
+			n.done_by_status++
+			break
+		}
+		// If the status bits do not latch while interrupts are masked, the
+		// data itself says whether the transfer finished.
+		if poll > 0 && n.tail_in_sram(dst, data, bytes) {
+			done = true
+			n.done_by_readback++
 			break
 		}
 		n.delay(1000)
@@ -246,6 +284,8 @@ pub fn (mut n Nic) boot(fw &Firmware, image ImageType) bool {
 	n.sections_loaded = 0
 	n.chunks_loaded = 0
 	n.bytes_loaded = 0
+	n.done_by_status = 0
+	n.done_by_readback = 0
 	if !fw.usable() { return n.fail(.firmware_unusable) }
 	n.phy_config = fw.phy_sku
 	n.cmd_queue = if fw.has_capa(12) { cmd_queue_dqa } else { cmd_queue_legacy }

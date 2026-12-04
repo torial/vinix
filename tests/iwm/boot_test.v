@@ -52,6 +52,7 @@ fn test_boots_the_init_image_to_alive() {
 	// separator is never written.
 	assert rig.nic.sections_loaded == 2 && rig.nic.chunks_loaded == 3
 	assert rig.nic.bytes_loaded == 155000
+	assert rig.nic.done_by_status == 3 && rig.nic.done_by_readback == 0
 	assert rig.card.loaded.len == 3
 	assert rig.card.loaded[0].dst == 0x800000 && rig.card.loaded[0].bytes == pattern(5000, 1)
 	assert rig.card.loaded[1].dst == 0 && rig.card.loaded[1].bytes == pattern(150000, 2)[..131072]
@@ -234,4 +235,55 @@ fn test_the_real_image_boots_in_the_model() {
 		for chunk in rig.card.loaded { assert chunk.dst != 0xffffcccc }
 		eprintln('real image ${image} booted in the model: chunks ${rig.nic.chunks_loaded}, bytes ${rig.nic.bytes_loaded}')
 	}
+}
+
+fn apply_command(command u16, clear u16, set u16) u16 { return (command & ~clear) | set }
+
+// The first run on real hardware failed because the PCI setup line cleared the
+// bus-master bit. The attacker here is that line: (clear 5, set 2|1<<10).
+fn test_the_pci_command_the_driver_asks_for_enables_bus_mastering() {
+	faulty := apply_command(0x0007, 5, 2 | (u16(1) << 10))
+	assert faulty & 4 == 0 // the old call really did turn bus mastering off
+	for command in [u16(0), 1, 2, 4, 7, 0x400, 0xffff, 0x0406] {
+		got := apply_command(command, pci_command_clear, pci_command_set)
+		assert got == pci_command_for_polling(command)
+		assert got & 2 != 0 // memory decoding
+		assert got & 4 != 0 // bus mastering
+		assert got & 0x400 != 0 // legacy interrupt disabled
+		assert got & 1 == 0 // no I/O decoding
+	}
+}
+
+// Reproduces what the Vaio logged: the transfer starts and never finishes.
+fn test_without_bus_mastering_the_firmware_dma_never_finishes() {
+	mut rig := new_rig()
+	rig.card.bus_master = false
+	fw := boot_firmware(0)
+	assert !rig.nic.boot(&fw, .init)
+	assert rig.nic.failure == .chunk_timeout && rig.nic.stage == .nic_initialised
+	assert rig.nic.chunks_loaded == 0 && rig.card.loaded.len == 0
+}
+
+fn test_completion_is_seen_by_readback_when_status_bits_do_not_latch() {
+	mut rig := new_rig()
+	rig.card.no_latch = true
+	fw := boot_firmware(0)
+	assert rig.nic.boot(&fw, .init)
+	assert rig.nic.done_by_status == 0 && rig.nic.done_by_readback == 3
+	assert rig.nic.chunks_loaded == 3
+}
+
+// The attacker: a card whose SRAM still holds the right bytes from an earlier
+// boot, and whose DMA never runs. Without clearing the tail first, the readback
+// would call the chunk done.
+fn test_stale_firmware_in_sram_cannot_pass_for_a_finished_chunk() {
+	mut rig := new_rig()
+	fw := boot_firmware(0)
+	assert rig.nic.boot(&fw, .init)
+	assert rig.card.loaded.len == 3 // the right bytes are now in the model SRAM
+	rig.card.stall_chunks = true
+	rig.card.no_latch = true
+	assert !rig.nic.boot(&fw, .init)
+	assert rig.nic.failure == .chunk_timeout
+	assert rig.nic.done_by_readback == 0
 }

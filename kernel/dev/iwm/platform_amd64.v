@@ -91,9 +91,9 @@ fn failure_name(f Failure) &char {
 
 fn report(nic &Nic) {
 	if nic.stage == .alive {
-		C.kprintf(c'iwm: INIT firmware alive: status %04llx, %llu section(s), %llu chunk(s), %llu bytes; error table %08llx, log table %08llx, scheduler %08llx, %llu other notification(s)\n',
+		C.kprintf(c'iwm: INIT firmware alive: status %04llx, %llu section(s), %llu chunk(s) [%llu seen by status bits, %llu by readback], %llu bytes; error table %08llx, log table %08llx, scheduler %08llx, %llu other notification(s)\n',
 			u64(nic.alive_status), u64(nic.sections_loaded), u64(nic.chunks_loaded),
-			u64(nic.bytes_loaded), u64(nic.error_table), u64(nic.log_table),
+			u64(nic.done_by_status), u64(nic.done_by_readback), u64(nic.bytes_loaded), u64(nic.error_table), u64(nic.log_table),
 			u64(nic.sched_base), u64(nic.notifications))
 		return
 	}
@@ -135,9 +135,10 @@ fn card_probe(mut dev devcore.Device) bool {
 			devcore.sleep_ms(10)
 		}
 	}
-	// Memory decoding and bus mastering on; legacy interrupts off, because
-	// this driver polls.
-	dev.pci.update_command(5, 2 | (u16(1) << 10))
+	// Memory decoding and bus mastering on (the card DMAs its firmware and its
+	// notifications), legacy interrupts off because this driver polls. See
+	// pci_command_for_polling: this once cleared bus mastering by mistake.
+	dev.pci.update_command(pci_command_clear, pci_command_set)
 	bar := dev.pci.get_bar(0)
 	if !bar.is_mmio || bar.base == 0 || bar.size < 0x2000 || bar.base + bar.size < bar.base {
 		C.kprintf(c'iwm: BAR 0 is not usable memory (base %llx, size %llx)\n', u64(bar.base),

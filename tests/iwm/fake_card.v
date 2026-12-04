@@ -30,7 +30,9 @@ mut:
 	// Faults to inject.
 	never_ready    bool
 	never_clock    bool
-	stall_chunks   bool
+	stall_chunks   bool // the chunk DMA never runs at all
+	no_latch       bool // DMA runs, but CSR_INT/FH_INT never latch the completion
+	bus_master     bool // PCI bus mastering enabled; without it no DMA can run
 	no_alive       bool
 	bad_status     bool
 	alive_len      u32 = 68
@@ -39,6 +41,7 @@ mut:
 
 	// What happened.
 	loaded       []LoadedChunk
+	sram_writes  map[u32]u32 // words the host wrote directly into SRAM
 	cpu_released bool
 	rx_enabled   bool
 	resets       int
@@ -60,7 +63,7 @@ fn fake_read(cookie voidptr, reg u32) u32 {
 		}
 		hbus_targ_mem_rdat {
 			if !c.nic_awake { c.locked_prph++ }
-			v := c.mem_r
+			v := c.sram_word(c.mem_r)
 			c.mem_r += 4
 			return v
 		}
@@ -107,7 +110,11 @@ fn fake_write(cookie voidptr, reg u32, value u32) {
 		}
 		hbus_targ_mem_waddr { c.mem_w = value }
 		hbus_targ_mem_raddr { c.mem_r = value }
-		hbus_targ_mem_wdat { c.mem_w += 4 }
+		hbus_targ_mem_wdat {
+			if !c.nic_awake { c.locked_prph++ }
+			c.sram_writes[c.mem_w] = value
+			c.mem_w += 4
+		}
 		else {
 			c.regs[reg / 4] = value
 			if reg == fh_tcsr_tx_config(fh_srvc_chnl) && value & fh_tcsr_tx_config_dma_chnl_enable != 0 {
@@ -127,7 +134,23 @@ fn fake_delay(cookie voidptr, us u32) {
 
 fn fake_barrier() {}
 
+// One word of the card's SRAM: a word the host wrote wins until a DMA covers
+// it; otherwise the newest chunk that covers it; otherwise zero.
+fn (c &FakeCard) sram_word(addr u32) u32 {
+	if addr in c.sram_writes { return c.sram_writes[addr] }
+	for i := c.loaded.len - 1; i >= 0; i-- {
+		chunk := c.loaded[i]
+		if addr >= chunk.dst && addr + 4 <= chunk.dst + u32(chunk.bytes.len) {
+			o := int(addr - chunk.dst)
+			return u32(chunk.bytes[o]) | u32(chunk.bytes[o + 1]) << 8 | u32(chunk.bytes[o + 2]) << 16 |
+				u32(chunk.bytes[o + 3]) << 24
+		}
+	}
+	return 0
+}
+
 fn (mut c FakeCard) service_dma() {
+	if !c.bus_master || c.stall_chunks { return }
 	dst := c.regs[fh_srvc_sram_addr(fh_srvc_chnl) / 4]
 	lo := c.regs[fh_tfdib_ctrl0(fh_srvc_chnl) / 4]
 	ctrl1 := c.regs[fh_tfdib_ctrl1(fh_srvc_chnl) / 4]
@@ -136,7 +159,10 @@ fn (mut c FakeCard) service_dma() {
 	mut bytes := []u8{len: int(length)}
 	unsafe { C.memcpy(bytes.data, c.virt(bus), length) }
 	c.loaded << LoadedChunk{ dst: dst, bytes: bytes }
-	if !c.stall_chunks {
+	for addr in c.sram_writes.keys() {
+		if addr >= dst && addr < dst + length { c.sram_writes.delete(addr) }
+	}
+	if !c.no_latch {
 		c.regs[csr_int / 4] |= int_bit_fh_tx
 		c.regs[csr_fh_int_status / 4] |= 1
 	}
@@ -232,5 +258,7 @@ fn new_rig() &Rig {
 		host_int_quirk: true
 	}
 	r.card.regs[csr_hw_rev / 4] = 0x00000144
+	// What the driver asks the PCI layer for decides whether the card may DMA.
+	r.card.bus_master = pci_command_for_polling(0) & 4 != 0
 	return r
 }

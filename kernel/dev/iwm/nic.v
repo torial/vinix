@@ -76,6 +76,19 @@ pub enum Failure {
 	hardware_error     // the card flagged a hardware or firmware error
 }
 
+// PCI COMMAND register bits the card needs. Memory decoding lets the CPU reach
+// its registers; bus mastering lets the card read firmware and write
+// notifications in host memory (without it a DMA starts and never completes,
+// which is exactly how the first test on real hardware failed); the legacy
+// interrupt is disabled because this driver polls. I/O decoding is not used.
+// update_command(clear, set) clears first, then sets.
+pub const pci_command_clear = u16(1) // I/O space
+pub const pci_command_set = u16(2) | u16(4) | (u16(1) << 10)
+
+pub fn pci_command_for_polling(command u16) u16 {
+	return (command & ~pci_command_clear) | pci_command_set
+}
+
 pub struct Nic {
 pub mut:
 	hw    Hardware
@@ -112,6 +125,10 @@ pub mut:
 	sections_loaded u32
 	chunks_loaded   u32
 	bytes_loaded    u32
+	// How each chunk was seen to finish: the card's own status bits, or the
+	// data read back out of its memory. Kept so a log can say which one worked.
+	done_by_status   u32
+	done_by_readback u32
 
 	// Registers captured when a step fails.
 	snap_int    u32
