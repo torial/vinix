@@ -196,3 +196,26 @@ iwm: INIT firmware alive: status cafe, 2 section(s), 3 chunk(s) [3 seen by statu
   has been sent to it yet.
 - **Next (M2c):** post-alive setup, host command ring, the NVM access command to
   read the MAC address, then load the REGULAR image. M3 (scan) follows.
+
+## Allocation check (2026-12-05, rebased onto origin/master 2e57cb907)
+
+`tests/kernel-allocs/run.sh`, run with V 0.5.2 `b563203` (the V the kernel was
+built with), reports two heap allocations in this driver, both in
+`kernel/dev/iwm/platform_amd64.v`:
+
+- `firmware_names` (`const` string array): made once at boot. Needs an
+  `allowed.txt` entry, or the array can become two explicit lookups.
+- `fw := load_firmware()` in `card_probe`: `&fw` is passed to `boot`, so V moves
+  the `Firmware` struct (it holds fixed arrays) to the heap, and nothing frees
+  it. One leak per probe, so once per boot on this laptop. Make it a module
+  global (no allocation) in the next change that rebuilds the kernel.
+
+The same run also reports 41 other NEW sites in files this branch does not
+touch, three of them unchanged since before `allowed.txt` was last updated
+(`pipe/pipe.v`, `pci/scan.v`, `x86/cpu/features.v`), so that V reports sites the
+list was not generated with, or the list is stale. Upstream `check.yml` is red
+on this commit for an unrelated reason and does not run this check. Until the
+project's pinned V is confirmed, treat pass/fail as unreliable and compare site
+lists instead. The runtime measurements in `AGENTS.md` (`PERF-OPS`, `PERF-CHURN`)
+are deferred: the probe runs once, and M2c will change the code they would
+measure.
