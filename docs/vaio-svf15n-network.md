@@ -230,7 +230,7 @@ work builds with V master; the kernel build with it is still to be done
 
 ## M2c: host commands, MAC address, calibration, REGULAR image (2026-12-05)
 
-Done against the register model; **not yet run on silicon**. After this ISO the
+Done against the register model, then **confirmed on silicon** (third run, below). The
 bootlog should read, in order (each line appears only if the step before it
 worked, and the first step that fails prints `iwm: <INIT|REGULAR> startup FAILED:
 <reason>` plus register and counter lines):
@@ -265,7 +265,7 @@ them:
 - The PHY DB notifications are counted, not stored. They must be stored before
   the REGULAR image can be configured for scanning (M3).
 
-The model's assumptions, which silicon may contradict:
+The model's assumptions (all three held on the Vaio's first run; see the third run, below):
 - Receive availability is `(write pointer - buffers filled) mod 256`, read from
   how the reference driver writes the pointer. It is why the model drops a frame
   when the host stopped restocking.
@@ -299,3 +299,34 @@ Also changed: `tests/iwm/run.v` copies every driver and test file by pattern
 (it listed names by hand, and a new file was silently left out).
 The allocation findings above are fixed: the parsed firmware is a module global
 cleared with its image, and the file-name array is two literals.
+
+## Third run on the Vaio (2026-12-05, `vinix-vaio-test3.iso`): M2c confirmed on silicon
+
+Release base c34a6707 plus the M2c commit. Photo of the bootlog, first attempt:
+
+```
+iwm: INIT firmware alive: status cafe, 2 section(s), 3 chunk(s) [3 seen by status bits, 0 by readback], 262144 bytes; error table 0080b924, log table 00801f74, scheduler 0080d700, 0 other notification(s)
+iwm: INIT commands done: MAC 0c:8b:fd:dd:58:56 (NVM HW section 896 bytes)
+iwm: command queue 0, scheduler base 0080d700 (register says 0080d700), radio enabled, calibration complete [15 PHY DB notification(s)], 4 command(s) sent, 0 stray answer(s), 0 error notification(s), 0 other notification(s)
+iwm: REGULAR firmware alive: status cafe, 2 section(s), 3 chunk(s) [3 seen by status bits, 0 by readback], 262144 bytes; error table 008093ec, log table 00802aa0, scheduler 0080b380, 0 other notification(s)
+iwm: REGULAR firmware alive with its command queue ready (queue 0)
+```
+
+What this shows:
+- All four host commands were answered (4 sent, 0 stray answers, 0 error
+  notifications). The command queue is queue 0, so this firmware uses the
+  dynamic-queue layout, as the model assumed. The scheduler base read back from
+  the register equals the one written.
+- Receive availability, the doorbell prerequisites and empty acknowledgements
+  for the BT, antenna and PHY commands (the three model assumptions above) all
+  held: the exchange worked end to end.
+- The radio switch allows transmitting and calibration completed, with 15 PHY
+  database notifications (counted, not yet stored: M3 must store them).
+- The NVM hardware section is 896 bytes (the read asked for up to 2 KiB).
+- The REGULAR image booted to ALIVE after the INIT image was stopped, with its
+  own error/log tables and scheduler address, and its command queue came up.
+- MAC `0c:8b:fd:dd:58:56` passed the plausibility checks. It has not yet been
+  compared with a printed label; that is an open independent check.
+- Still not exercised on silicon: the readback fallback for firmware chunks
+  (all six chunks were confirmed by status bits), the failure paths, and
+  anything after the REGULAR image is alive (scan is M3).
