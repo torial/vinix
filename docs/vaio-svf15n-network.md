@@ -219,3 +219,11 @@ project's pinned V is confirmed, treat pass/fail as unreliable and compare site
 lists instead. The runtime measurements in `AGENTS.md` (`PERF-OPS`, `PERF-CHURN`)
 are deferred: the probe runs once, and M2c will change the code they would
 measure.
+
+Rerun with V master (0.5.3 `d839b03`, 2026-12-05): 163 NEW sites instead of 41,
+and the labels differ from `allowed.txt` (`conversion to interface` where the
+list says `cast to interface`), so the list matches neither compiler and
+pass/fail from this check is not usable here. The two `dev/iwm` sites above are
+reported at the same lines by both compilers, so they stand. Going forward this
+work builds with V master; the kernel build with it is still to be done
+(M2c's build will be the first).
