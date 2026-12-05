@@ -166,3 +166,33 @@ the new drivers work on real silicon and must not be reported as if they do.
   the transfer, so stale data cannot pass), in addition to the status bits.
   This removes the "status bits may not latch while masked" risk from the first
   real success. The log line reports how many chunks were seen by each means.
+
+## Second run on the Vaio (2026-12-04, `vinix-vaio-test2.iso`): INIT firmware alive
+
+Boot log, photographed from the Vaio's terminal:
+
+```
+iwm: PCI 2:0.0 Intel Wireless 7260 8086:08b1
+iwm: firmware intel/iwlwifi/iwlwifi-7260-17.ucode: version 17.bfb58538, 1049340 byte(s), 2 TLV(s) skipped
+iwm: hardware revision 00000144; starting INIT firmware
+iwm: INIT firmware alive: status cafe, 2 section(s), 3 chunk(s) [3 seen by status bits, 0 by readback], 262144 bytes; error table 0080b924, log table 00801f74, scheduler 0080d700, 0 other notification(s)
+```
+
+- **M2b is confirmed on silicon.** The bus-master fix was the whole cause of the
+  first failure. Alive status `0xcafe` is the firmware's OK value.
+- **Sizes cross-checked** against the image rather than taken from the log: the
+  INIT image's two loadable sections are 81,920 and 180,224 bytes (sum 262,144),
+  the second needing two chunks (131,072 + 49,152), hence 3 chunks. The 32-byte
+  separator section is not loaded. The three table addresses lie in the device's
+  `0x0080xxxx` SRAM window.
+- **Resolved:** the separator-skip deviation (see Progress) is harmless for the
+  INIT image, and CSR_INT does latch while masked: all 3 chunks completed by
+  status bits.
+- **Not resolved by this run:** the SRAM readback fallback never ran (0 by
+  readback), so it is still exercised only against the model. It only matters if
+  a later image or card revision stops latching.
+- **Not yet shown:** the REGULAR (runtime) image, any host command, and the NVM
+  read for the MAC address. The firmware has answered "alive" once; no command
+  has been sent to it yet.
+- **Next (M2c):** post-alive setup, host command ring, the NVM access command to
+  read the MAC address, then load the REGULAR image. M3 (scan) follows.
