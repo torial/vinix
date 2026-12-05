@@ -20,6 +20,11 @@ fn (mut n Nic) prepare_memory() bool {
 	n.kw = n.pool.carve(4096, 16) or { return n.fail(.out_of_memory) }
 	n.tx_desc = n.pool.carve(u64(tx_ring_count) * u64(tfd_bytes), 256) or { return n.fail(.out_of_memory) }
 	n.fw_dma = n.pool.carve(fw_dma_bytes, 16) or { return n.fail(.out_of_memory) }
+	// The scheduler's byte-count table wants 1 KiB alignment (the card is given
+	// the address shifted right by ten bits).
+	n.sched = n.pool.carve(u64(max_queues) * scd_bc_bytes_per_queue, 1024) or { return n.fail(.out_of_memory) }
+	n.cmd_bufs = n.pool.carve(u64(tx_ring_count) * cmd_slot_bytes, 256) or { return n.fail(.out_of_memory) }
+	n.resp = n.pool.carve(rbuf_size, 16) or { return n.fail(.out_of_memory) }
 	for i in 0 .. rx_queue_size {
 		unsafe {
 			*(&u32(n.rx_desc.virt + u64(i) * 4)) = u32((n.rx_bufs.bus + u64(i) * rbuf_size) >> 8)
@@ -49,7 +54,12 @@ fn (mut n Nic) nic_config() {
 }
 
 fn (mut n Nic) nic_rx_init() bool {
-	unsafe { C.memset(n.rx_stat.virt, 0, n.rx_stat.bytes) }
+	unsafe {
+		C.memset(n.rx_stat.virt, 0, n.rx_stat.bytes)
+		// A second boot reuses these buffers; whatever the first left in them
+		// must not look like a frame.
+		C.memset(n.rx_bufs.virt, 0, n.rx_bufs.bytes)
+	}
 	n.rx_cur = 0
 	n.disable_rx_dma()
 	if !n.nic_lock() { return n.fail(.nic_lock_timeout) }
@@ -226,45 +236,12 @@ fn (mut n Nic) take_alive(payload &u8, length u32) bool {
 	return true
 }
 
-// Walk the frames of one receive buffer, looking for the alive notification.
-fn (mut n Nic) scan_buffer(buffer &u8) bool {
-	mut offset := u32(0)
-	mut found := false
-	for offset + 8 <= u32(rbuf_size) {
-		head := n.frame_word(buffer, offset)
-		if head == rx_frame_invalid || head & rx_frame_size_mask == 0 { break }
-		length := head & rx_frame_size_mask
-		code := unsafe { buffer[offset + 4] }
-		if code == notif_alive && length >= 4 {
-			if offset + 8 + (length - 4) > u32(rbuf_size) { break }
-			if n.take_alive(unsafe { buffer + offset + 8 }, length - 4) { found = true }
-		} else {
-			n.notifications++
-			n.last_notification = code
-		}
-		offset += (length + 4 + rx_frame_align - 1) & ~(rx_frame_align - 1)
-	}
-	return found
-}
-
 // Wait for the firmware to announce itself. Returns true only when it did, with
-// status OK.
+// status OK. Frames are read by poll_rx (cmd.v), which also puts the receive
+// buffers back in the card's hands.
 fn (mut n Nic) wait_alive() bool {
 	for _ in 0 .. 1000 { // one second
-		n.hw.barrier()
-		low := unsafe { n.rx_stat.virt[0] }
-		high := unsafe { n.rx_stat.virt[1] }
-		closed := int((u16(high) << 8 | u16(low)) & 0xfff) & (rx_queue_size - 1)
-		mut alive := false
-		for n.rx_cur != closed {
-			buffer := unsafe { n.rx_bufs.virt + u64(n.rx_cur) * rbuf_size }
-			if n.scan_buffer(buffer) { alive = true }
-			n.rx_cur = (n.rx_cur + 1) & (rx_queue_size - 1)
-		}
-		if alive {
-			// Tell the card how far we have read. It insists on a multiple of 8.
-			last := if closed == 0 { rx_queue_size - 1 } else { closed - 1 }
-			n.wr(fh_rscsr_chnl0_wptr, u32(last) & ~u32(7))
+		if n.poll_rx() {
 			if n.alive_status != alive_status_ok { return n.fail(.alive_bad_status) }
 			n.stage = .alive
 			return true
@@ -286,10 +263,29 @@ pub fn (mut n Nic) boot(fw &Firmware, image ImageType) bool {
 	n.bytes_loaded = 0
 	n.done_by_status = 0
 	n.done_by_readback = 0
+	n.fw_flags = fw.flags
+	n.cmd_cur = 0
+	n.pend_active = false
+	n.pend_done = false
+	n.pend_failed = false
+	n.resp_len = 0
+	n.stray_responses = 0
+	n.rx_restocks = 0
+	n.init_complete_seen = false
+	n.phy_db_notifs = 0
+	n.error_notifs = 0
+	n.commands_sent = 0
 	if !fw.usable() { return n.fail(.firmware_unusable) }
 	n.phy_config = fw.phy_sku
-	n.cmd_queue = if fw.has_capa(12) { cmd_queue_dqa } else { cmd_queue_legacy }
+	n.calib_flow = fw.calibration[int(image)].flow_trigger
+	n.calib_event = fw.calibration[int(image)].event_trigger
+	n.cmd_queue = if fw.has_capa(capa_dqa) { cmd_queue_dqa } else { cmd_queue_legacy }
 	if !n.prepare_memory() { return false }
+	// A new run starts with empty command and scheduler tables.
+	unsafe {
+		C.memset(n.tx_desc.virt, 0, n.tx_desc.bytes)
+		C.memset(n.sched.virt, 0, n.sched.bytes)
+	}
 	n.hw_rev = n.rd(csr_hw_rev)
 	if !n.start_hw() { return false }
 	n.wr(csr_int, ~u32(0))

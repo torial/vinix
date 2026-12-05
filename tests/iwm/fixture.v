@@ -52,3 +52,42 @@ fn fixture_image() []u8 {
 	fixture_tlv(mut out, 19, le32_bytes([u32(0x00400000), 0x11111111, 0x22222222]))
 	return out
 }
+
+// Shared by the test files: each must build on its own, because V compiles
+// them one at a time when a combined run fails.
+fn pattern(size int, seed u8) []u8 {
+	mut out := []u8{len: size}
+	for i in 0 .. size { out[i] = u8(i * 7 + 3) ^ seed }
+	return out
+}
+
+fn section_payload(devoff u32, data []u8) []u8 {
+	mut out := le32_bytes([devoff])
+	out << data
+	return out
+}
+
+// An image shaped like the real 7260 one: three sections per image (two real,
+// then the 0xffffcccc CPU separator), a PHY SKU, and the other metadata TLVs.
+fn boot_fixture(big int) []u8 {
+	mut out := fixture_header(0x11)
+	fixture_tlv(mut out, 18, le32_bytes([u32(0x59fb4b7f)]))
+	fixture_tlv(mut out, 23, le32_bytes([u32(0x00330018)]))
+	fixture_tlv(mut out, 31, le32_bytes([u32(40)]))
+	for kind in [u32(20), 19] {
+		fixture_tlv(mut out, kind, section_payload(0x800000, pattern(5000, 1)))
+		fixture_tlv(mut out, kind, section_payload(0, pattern(150000, 2)))
+		// An extra section sits before the separator, where the loader will
+		// reach it.
+		if big > 0 && kind == 20 {
+			fixture_tlv(mut out, kind, section_payload(0x1000, pattern(big, 4)))
+		}
+		fixture_tlv(mut out, kind, section_payload(0xffffcccc, pattern(32, 3)))
+	}
+	return out
+}
+
+fn boot_firmware(big int) Firmware {
+	bytes := boot_fixture(big)
+	return parse_firmware(fixture_blob(bytes)) or { panic('fixture image refused') }
+}

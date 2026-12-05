@@ -22,11 +22,23 @@ fn main() {
 	work := os.join_path(os.temp_dir(), 'vinix-iwm-${os.getpid()}')
 	os.mkdir_all(work) or { panic(err) }
 	defer { os.rmdir_all(work) or {} }
-	for name in ['firmware.v', 'regs.v', 'nic.v', 'boot.v'] {
+	// Every driver file except the platform glue (which imports the kernel), and
+	// every test file except this runner. Listing names by hand lets a new file
+	// be forgotten; copying by pattern cannot.
+	mut copied := 0
+	for name in os.ls(root + '/kernel/dev/iwm') or { panic(err) } {
+		if !name.ends_with('.v') || name.starts_with('platform_') { continue }
 		os.cp(root + '/kernel/dev/iwm/' + name, work + '/' + name) or { panic(err) }
+		copied++
 	}
-	for name in ['fixture.v', 'firmware_test.v', 'fake_card.v', 'boot_test.v'] {
+	for name in os.ls(root + '/tests/iwm') or { panic(err) } {
+		if !name.ends_with('.v') || name == 'run.v' { continue }
 		os.cp(root + '/tests/iwm/' + name, work + '/' + name) or { panic(err) }
+		copied++
+	}
+	if copied < 8 {
+		eprintln('ERROR: only ${copied} source files found; refusing to report a result.')
+		exit(2)
 	}
 	os.write_file(work + '/v.mod', "Module { name: 'iwm_fixture' }") or { panic(err) }
 	mut p := os.new_process(os.getenv_opt('V') or { @VEXE })

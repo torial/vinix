@@ -61,6 +61,9 @@ pub enum Stage {
 	firmware_uploaded
 	cpu_released
 	alive
+	queue_ready // post-alive done: the command queue is live
+	nvm_read    // the card's MAC address is known
+	calibrated  // the INIT image reported its calibration complete
 }
 
 pub enum Failure {
@@ -74,6 +77,12 @@ pub enum Failure {
 	alive_timeout      // firmware was released but never answered
 	alive_bad_status   // firmware answered, but not with "OK"
 	hardware_error     // the card flagged a hardware or firmware error
+	command_timeout    // a host command got no answer
+	command_failed     // the firmware answered a host command with its failure flag
+	command_refused    // the command could not be queued (too large, or one is already pending)
+	response_malformed // an answer arrived whose contents do not make sense
+	nvm_invalid        // the NVM data read back is not usable (for instance a bad MAC)
+	calib_timeout      // the INIT image never reported its calibration complete
 }
 
 // PCI COMMAND register bits the card needs. Memory decoding lets the CPU reach
@@ -107,6 +116,39 @@ pub mut:
 	tx_desc Region
 	fw_dma  Region
 	rx_cur  int
+
+	// M2c: the scheduler's byte-count table, the command slots, and a copy of the
+	// last command answer (the receive buffer it arrived in is reused).
+	sched     Region
+	cmd_bufs  Region
+	resp      Region
+	fw_flags  u32 // TLV flags of the loaded firmware (byte-count table layout)
+	cmd_cur   u32 // next command slot
+	// The one command in flight. One at a time keeps the matching strict.
+	pend_active bool
+	pend_done   bool
+	pend_failed bool
+	pend_idx    u32
+	pend_code   u8
+	resp_len    u32
+	// Answers that did not match the command in flight, and why they are counted.
+	stray_responses u32
+	rx_restocks     u32
+	// Seen as unsolicited notifications from the firmware.
+	init_complete_seen bool
+	phy_db_notifs      u32
+	error_notifs       u32
+	last_error_type    u32
+	// Results.
+	sched_base_reg u32 // what the scheduler register says; compared with the alive notification
+	radio_enabled  bool // the radio switch allows transmitting (CSR_GP_CNTRL bit 27 set)
+	nvm_bytes      u32
+	nvm_status     u16
+	mac            [6]u8
+	commands_sent  u32
+	last_cmd_code  u8
+	calib_flow     u32 // default calibration triggers for the image being run
+	calib_event    u32
 
 	stage   Stage
 	failure Failure

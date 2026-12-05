@@ -197,3 +197,68 @@ const alive_status_ok = u16(0xcafe)
 const rx_frame_size_mask = u32(0x00003fff)
 const rx_frame_invalid = u32(0x55550000)
 const rx_frame_align = u32(0x40)
+
+// ---- M2c: host commands, the transmit scheduler, NVM and calibration ----
+
+const hbus_targ_wrptr = hbus_base + 0x060
+const gp_cntrl_hw_rf_kill_sw = u32(0x08000000) // set = the radio switch allows transmitting
+
+// Scheduler: per-queue status, read pointers and the context the firmware keeps
+// in its own SRAM (reached through the sched_base the alive notification gives).
+const scd_aggr_sel = scd_base + 0x248
+const scd_en_ctrl = scd_base + 0x254
+const scd_context_mem_lower = u32(0x600)
+const scd_trans_tbl_mem_upper = u32(0x808)
+const scd_queue_stts_pos_txf = u32(0)
+const scd_queue_stts_pos_active = u32(3)
+const scd_queue_stts_pos_wsl = u32(4)
+const scd_queue_stts_pos_scd_act_en = u32(19)
+const scd_queue_stts_msk = u32(0x017F0000)
+const scd_ctx_reg2_win_size_pos = u32(0)
+const scd_ctx_reg2_frame_limit_pos = u32(16)
+const frame_limit = u32(64)
+const scd_bc_entries = 320 // per queue: 256 slots, then the first 64 again
+const scd_bc_bytes_per_queue = 640
+const max_queues = 31
+const tx_crc_size = u32(4)
+const tx_delimiter_size = u32(4)
+const ucode_flags_dw_bc_table = u32(1) << 4
+
+fn scd_queue_rdptr(queue u32) u32 { return scd_base + 0x68 + queue * 4 }
+
+fn scd_queue_status_bits(queue u32) u32 { return scd_base + 0x10c + queue * 4 }
+
+fn scd_context_queue_offset(queue u32) u32 { return scd_context_mem_lower + queue * 8 }
+
+// Transmit frame descriptor: 128 bytes, num_tbs at byte 3, then up to 20
+// (address-low u32, address-high-and-length u16) buffers of 6 bytes each.
+const tfd_num_tbs_offset = 3
+const tfd_tb_offset = 4
+
+// Host commands. Each sits in a 4-byte header {code, group/flags, index, queue}
+// followed by its payload, in a slot of the command buffer ring.
+const cmd_header_bytes = 4
+const cmd_payload_max = 320
+const cmd_slot_bytes = 512
+const cmd_flag_failed = u8(0x40)
+const rx_origin_firmware = u8(0x80) // set on the queue byte of unsolicited notifications
+
+const cmd_nvm_access = u8(0x88)
+const cmd_bt_config = u8(0x9b)
+const cmd_tx_ant_config = u8(0x98)
+const cmd_phy_config = u8(0x6a)
+const notif_error = u8(0x2)
+const notif_init_complete = u8(0x4)
+const notif_calib_phy_db = u8(0x6b)
+
+const bt_coex_wifi = u32(3)
+const bt_coex_high_band_ret = u32(1) << 4
+
+const nvm_section_hw = u16(0)
+const nvm_read_bytes = u16(2048)
+const nvm_hw_addr_offset = 0x15 * 2 // 7000 family: word 0x15 of the HW section
+const nvm_response_header = 8
+
+const fw_phy_cfg_tx_chain_pos = u32(16)
+const fw_phy_cfg_tx_chain = u32(0xf) << 16
+const capa_dqa = u32(12)

@@ -227,3 +227,75 @@ pass/fail from this check is not usable here. The two `dev/iwm` sites above are
 reported at the same lines by both compilers, so they stand. Going forward this
 work builds with V master; the kernel build with it is still to be done
 (M2c's build will be the first).
+
+## M2c: host commands, MAC address, calibration, REGULAR image (2026-12-05)
+
+Done against the register model; **not yet run on silicon**. After this ISO the
+bootlog should read, in order (each line appears only if the step before it
+worked, and the first step that fails prints `iwm: <INIT|REGULAR> startup FAILED:
+<reason>` plus register and counter lines):
+
+1. `iwm: INIT firmware alive: ...` (as before)
+2. `iwm: INIT commands done: MAC xx:xx:xx:xx:xx:xx (NVM HW section N bytes)`
+3. `iwm: command queue Q, scheduler base ..., radio enabled, calibration complete [N PHY DB notification(s)], ...`
+4. `iwm: REGULAR firmware alive: ...`
+5. `iwm: REGULAR firmware alive with its command queue ready (queue Q)`
+
+What it does (`kernel/dev/iwm/cmd.v`): post-alive set-up of the transmit
+scheduler (byte-count table address, command-queue enable, DMA channels); one
+host command at a time through the command queue, matched to its answer by
+queue, slot and code; a single receive path that tells answers from
+unsolicited notifications by the queue byte's top bit and hands the receive
+buffers back to the card after each batch; BT coexistence config; an NVM read of
+the HW section's first 2 KiB, from which the MAC is taken (word 0x15, bytes
+swapped per pair) and validated (not all zeros, not all ones, not multicast);
+antenna and PHY configuration; wait for `INIT_COMPLETE` and a PHY DB
+notification; then stop, boot the REGULAR image and repeat the post-alive step.
+
+Deviations from OpenBSD's `if_iwm.c`, so a hardware result can be read against
+them:
+- `iwm_ict_reset` is not called (no interrupts are used).
+- `iwm_sf_config` (smart FIFO) is not sent during INIT.
+- NVM: only the HW section is read, one chunk; channel and regulatory sections
+  are for scanning (M3).
+- NVM and calibration happen in one INIT boot (as Linux does); OpenBSD boots INIT
+  twice, once for each.
+- Calibration is skipped, not failed, when the radio switch forbids transmitting
+  (CSR_GP_CNTRL bit 27 clear); the MAC is still read and reported.
+- The PHY DB notifications are counted, not stored. They must be stored before
+  the REGULAR image can be configured for scanning (M3).
+
+The model's assumptions, which silicon may contradict:
+- Receive availability is `(write pointer - buffers filled) mod 256`, read from
+  how the reference driver writes the pointer. It is why the model drops a frame
+  when the host stopped restocking.
+- The card ignores a doorbell unless the ring base, the queue's active bit, the
+  scheduler table address and the slot's byte count are all in place. The
+  reference sets them up in that order; the model has no independent source for
+  *which* of them silicon really requires.
+- Answers to BT, antenna and PHY commands are modelled as empty frames; real
+  ones may carry a status word the driver does not read.
+
+Tests (`tests/iwm/cmd_test.v`: 22 new, 47 across the suite): set-up register by
+register, the command sequence and payloads, MAC un-swapping, a blocked radio,
+calibration that never completes, the dynamic-queue layout (queue 0), a model
+control showing it refuses a command when the queue is not set up, attackers on
+the answers (never, wrong slot, wrong queue, notification dressed as an answer,
+duplicated, firmware failure flag, six malformed NVM answers, three bad MACs, a
+too-short section), 700 commands across both ring wraps, a second boot, buffer
+wiping and frame walking at buffer ends.
+
+Mutation checks (each a real bug, each applied to a fresh copy, each must turn
+the suite red on an assertion; all nine did): no byte-count entry before the
+doorbell; no receive restock; no buffer wipe; no scheduler table address; the
+origin bit ignored; MAC bytes not swapped; slot not matched; wrong queue
+enabled; short NVM answer believed. An earlier version of this check reported
+"red" for every mutant because V falls back to compiling test files one at a
+time when a run fails, and one test file borrowed helpers from another;
+those were compile errors, not test failures. The helpers now live in
+`fixture.v`, and the script treats any compile error as an invalid mutant.
+
+Also changed: `tests/iwm/run.v` copies every driver and test file by pattern
+(it listed names by hand, and a new file was silently left out).
+The allocation findings above are fixed: the parsed firmware is a module global
+cleared with its image, and the file-name array is two literals.

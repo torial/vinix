@@ -39,6 +39,38 @@ mut:
 	noise_first    bool // another notification arrives before alive
 	raise_sw_error bool // the card flags a firmware error instead of answering
 
+	// The host-command side. The card only accepts a command when the queue is
+	// set up the way the reference driver sets it up: a ring base written, the
+	// queue switched on in the scheduler, a byte-count table address given and
+	// the slot's byte count filled in before the doorbell. Anything less and it
+	// ignores the doorbell, as silicon does; `rejected` and `reject_why` say so.
+	nvm_hw         []u8 // the HW NVM section this card holds
+	radio_blocked  bool // the radio switch forbids transmitting
+	phy_db_count   int = 2
+	// Faults on the answers.
+	no_responses   bool // never answer a command
+	skew_idx       bool // answer with the wrong slot index
+	wrong_queue    bool // answer on a queue that is not the command queue
+	as_notif       bool // dress the answer up as an unsolicited notification
+	twice          bool // answer every command twice
+	fail_code      u8   // answer this command with the failure flag set
+	nvm_status     u16  // non-zero status in the NVM answer
+	nvm_offset     u16  // add this to the offset the NVM answer claims
+	nvm_extra_len  u16  // add this to the length the NVM answer claims
+	nvm_short      bool // the NVM answer's data is shorter than its length claims
+	nvm_section    u16  // add this to the section the NVM answer claims
+	no_init_complete bool // calibration starts but never completes
+	sched_mismatch bool // the scheduler register disagrees with the alive notification
+
+	// What the host-command side saw.
+	rx_closed   u32 // receive buffers the card has filled, ever
+	rx_dropped  int // frames the card could not deliver: the host had posted no buffer
+	q_next      [32]u32
+	commands    []u8 // codes of the commands the card accepted, in order
+	bodies      [][]u8 // and their payloads
+	rejected    int
+	reject_why  string
+
 	// What happened.
 	loaded       []LoadedChunk
 	sram_writes  map[u32]u32 // words the host wrote directly into SRAM
@@ -67,6 +99,10 @@ fn fake_read(cookie voidptr, reg u32) u32 {
 			c.mem_r += 4
 			return v
 		}
+		csr_gp_cntrl {
+			v := c.regs[reg / 4]
+			return if c.radio_blocked { v & ~gp_cntrl_hw_rf_kill_sw } else { v | gp_cntrl_hw_rf_kill_sw }
+		}
 		else { return c.regs[reg / 4] }
 	}
 }
@@ -94,6 +130,13 @@ fn fake_write(cookie voidptr, reg u32, value u32) {
 				c.resets++
 				c.cpu_released = false
 				c.regs[reg / 4] = value & ~reset_sw_reset
+				// A reset empties the scheduler and the queues, so each boot must
+				// set them up again; the receive ring starts over too.
+				c.prph.clear()
+				c.rx_closed = 0
+				c.q_next = [32]u32{}
+				c.regs[hbus_targ_wrptr / 4] = 0
+				for q in u32(0) .. u32(31) { c.regs[fh_mem_cbbc_queue(q) / 4] = 0 }
 			} else if value & reset_stop_master != 0 {
 				c.regs[reg / 4] = value | reset_master_disabled
 			} else {
@@ -107,6 +150,10 @@ fn fake_write(cookie voidptr, reg u32, value u32) {
 		hbus_targ_prph_wdat {
 			if !c.nic_awake { c.locked_prph++ }
 			c.prph[c.regs[hbus_targ_prph_waddr / 4] & 0x000fffff] = value
+		}
+		hbus_targ_wrptr {
+			c.regs[reg / 4] = value
+			c.doorbell(value)
 		}
 		hbus_targ_mem_waddr { c.mem_w = value }
 		hbus_targ_mem_raddr { c.mem_r = value }
@@ -177,19 +224,36 @@ fn put32(buf &u8, offset u32, value u32) {
 	}
 }
 
-// Write one notification frame into receive buffer `index`.
-fn (mut c FakeCard) post(index u32, code u8, payload []u8) {
+// Hand the host one frame in the next receive buffer, as the card's receive
+// engine does: only if the host has posted a buffer for it. The write pointer
+// the host maintains, minus the buffers already filled, is how many remain
+// (this is the model's reading of the reference driver's behaviour, not
+// something measured on silicon). Without one the frame is lost and counted.
+fn (mut c FakeCard) deliver(code u8, flags u8, idx u8, qid u8, payload []u8) {
+	available := (c.regs[fh_rscsr_chnl0_wptr / 4] - c.rx_closed) & u32(rx_queue_size - 1)
+	if available == 0 {
+		c.rx_dropped++
+		return
+	}
+	index := c.rx_closed & u32(rx_queue_size - 1)
 	desc := u64(c.regs[fh_rscsr_chnl0_rbdcb_base / 4]) << 8
 	entry := unsafe { *(&u32(c.virt(desc + u64(index) * 4))) }
 	buffer := unsafe { &u8(c.virt(u64(entry) << 8)) }
 	put32(buffer, 0, u32(payload.len + 4))
 	unsafe {
 		buffer[4] = code
-		buffer[5] = 0
-		buffer[6] = 0
-		buffer[7] = 0
+		buffer[5] = flags
+		buffer[6] = idx
+		buffer[7] = qid
 		for i in 0 .. payload.len { buffer[8 + i] = payload[i] }
 	}
+	c.rx_closed++
+	status_area := unsafe { &u8(c.virt(u64(c.regs[fh_rscsr_chnl0_stts_wptr / 4]) << 4)) }
+	unsafe {
+		status_area[0] = u8(c.rx_closed)
+		status_area[1] = u8((c.rx_closed >> 8) & 0xf)
+	}
+	c.regs[csr_int / 4] |= int_bit_fh_rx
 }
 
 fn (mut c FakeCard) alive_payload() []u8 {
@@ -212,20 +276,157 @@ fn (mut c FakeCard) release_cpu() {
 		c.regs[csr_int / 4] |= int_bit_sw_err
 		return
 	}
-	status_area := unsafe { &u8(c.virt(u64(c.regs[fh_rscsr_chnl0_stts_wptr / 4]) << 4)) }
-	mut closed := u32(1)
+	// The scheduler's SRAM base is also readable from a register.
+	c.prph[scd_sram_base_addr & 0x000fffff] = if c.sched_mismatch { u32(0x00a00040) } else { u32(0x00a00000) }
 	if c.noise_first {
-		c.post(0, 0x77, [u8(1), 2, 3, 4])
-		c.post(1, notif_alive, c.alive_payload())
-		closed = 2
-	} else {
-		c.post(0, notif_alive, c.alive_payload())
+		c.deliver(0x77, 0, 0, rx_origin_firmware, [u8(1), 2, 3, 4])
 	}
+	c.deliver(notif_alive, 0, 0, 0, c.alive_payload())
+}
+
+// ---- host commands ----------------------------------------------------------------
+
+fn (mut c FakeCard) reject(why string) {
+	c.rejected++
+	c.reject_why = why
+}
+
+fn (c &FakeCard) read_word(addr u64) u32 { return unsafe { *(&u32(c.virt(addr))) } }
+
+// The doorbell: the host says "queue q now has entries up to slot n". The card
+// looks at each new slot's descriptor and command, and only acts on what it
+// would be able to act on.
+fn (mut c FakeCard) doorbell(value u32) {
+	q := (value >> 8) & 0xff
+	end := value & 0xff
+	if q >= 31 {
+		c.reject('doorbell for queue ${q}')
+		return
+	}
+	if end == c.q_next[q] { return } // setting the pointer to where it already is
+	if !c.nic_awake {
+		c.reject('doorbell while the NIC was allowed to sleep')
+		return
+	}
+	ring := u64(c.regs[fh_mem_cbbc_queue(q) / 4]) << 8
+	if ring == 0 {
+		c.reject('queue ${q} has no descriptor ring base')
+		return
+	}
+	if c.prph[scd_queue_status_bits(q) & 0x000fffff] & (u32(1) << scd_queue_stts_pos_active) == 0 {
+		c.reject('queue ${q} is not active in the scheduler')
+		return
+	}
+	table := u64(c.prph[scd_dram_base_addr & 0x000fffff]) << 10
+	if table == 0 {
+		c.reject('no scheduler byte-count table address')
+		return
+	}
+	for c.q_next[q] != end {
+		idx := c.q_next[q]
+		c.q_next[q] = (idx + 1) & u32(tx_ring_count - 1)
+		tfd := ring + u64(idx) * u64(tfd_bytes)
+		meta := c.read_word(tfd)
+		if (meta >> 24) & 0x1f != 1 {
+			c.reject('slot ${idx}: descriptor has ${(meta >> 24) & 0x1f} buffers, want 1')
+			continue
+		}
+		lo := c.read_word(tfd + u64(tfd_tb_offset))
+		hi_n_len := u32(unsafe { *(&u16(c.virt(tfd + u64(tfd_tb_offset) + 4))) })
+		length := hi_n_len >> 4
+		bus := u64(lo) | (u64(hi_n_len & 0xf) << 32)
+		if length < 4 || length > u32(cmd_header_bytes + cmd_payload_max) {
+			c.reject('slot ${idx}: command length ${length}')
+			continue
+		}
+		cmd := unsafe { &u8(c.virt(bus)) }
+		code := unsafe { cmd[0] }
+		hdr_idx := unsafe { cmd[2] }
+		hdr_q := unsafe { cmd[3] }
+		if u32(hdr_idx) != idx || u32(hdr_q) != q {
+			c.reject('slot ${idx}: header says index ${hdr_idx} queue ${hdr_q}')
+			continue
+		}
+		counted := unsafe { *(&u16(c.virt(table + u64(q) * u64(scd_bc_bytes_per_queue) + u64(idx) * 2))) }
+		if counted == 0 {
+			c.reject('slot ${idx}: no byte count written before the doorbell')
+			continue
+		}
+		mut body := []u8{len: int(length) - cmd_header_bytes}
+		for i in 0 .. body.len { body[i] = unsafe { cmd[cmd_header_bytes + i] } }
+		c.commands << code
+		c.bodies << body.clone()
+		c.respond(code, u8(idx), u8(q), body)
+	}
+}
+
+fn (mut c FakeCard) answer(code u8, idx u8, q u8, flags u8, payload []u8) {
+	if c.no_responses { return }
+	mut i := idx
+	mut qq := q
+	if c.skew_idx { i = idx + 1 }
+	if c.wrong_queue { qq = q + 1 }
+	if c.as_notif { qq |= rx_origin_firmware }
+	c.deliver(code, flags, i, qq, payload)
+	if c.twice { c.deliver(code, flags, i, qq, payload) }
+}
+
+fn (mut c FakeCard) respond(code u8, idx u8, q u8, body []u8) {
+	flags := if code == c.fail_code && c.fail_code != 0 { cmd_flag_failed } else { u8(0) }
+	match code {
+		cmd_nvm_access {
+			want := u32(body[6]) | u32(body[7]) << 8
+			mut data := []u8{}
+			for i in 0 .. int(want) {
+				if i < c.nvm_hw.len { data << c.nvm_hw[i] }
+			}
+			mut p := []u8{len: 8}
+			put16(p.data, 0, 0 + c.nvm_offset)
+			put16(p.data, 2, u16(data.len) + c.nvm_extra_len)
+			put16(p.data, 4, nvm_section_hw + c.nvm_section)
+			put16(p.data, 6, c.nvm_status)
+			if c.nvm_short && data.len > 4 { data = data[..data.len - 4] }
+			p << data
+			c.answer(code, idx, q, flags, p)
+		}
+		cmd_phy_config {
+			c.answer(code, idx, q, flags, [])
+			for _ in 0 .. c.phy_db_count {
+				c.deliver(notif_calib_phy_db, 0, 0, rx_origin_firmware, [u8(1), 0, 4, 0, 9, 9, 9, 9])
+			}
+			if !c.no_init_complete {
+				c.deliver(notif_init_complete, 0, 0, rx_origin_firmware, [u8(0), 0, 0, 0])
+			}
+		}
+		cmd_bt_config, cmd_tx_ant_config {
+			c.answer(code, idx, q, flags, [])
+		}
+		else {
+			c.answer(code, idx, q, cmd_flag_failed, [])
+		}
+	}
+}
+
+fn put16(buf &u8, offset u32, value u16) {
 	unsafe {
-		status_area[0] = u8(closed)
-		status_area[1] = u8(closed >> 8)
+		buf[offset] = u8(value)
+		buf[offset + 1] = u8(value >> 8)
 	}
-	c.regs[csr_int / 4] |= int_bit_fh_rx
+}
+
+// The address the model's NVM holds, and the HW section that carries it: a
+// KiB of pattern with the address at word 0x15, each pair of bytes swapped, as
+// the 7000 family stores it.
+const model_mac = [u8(0x00), 0x1e, 0x65, 0xa1, 0xb2, 0xc3]
+
+fn nvm_image(mac []u8) []u8 {
+	mut out := []u8{len: 1024}
+	for i in 0 .. out.len { out[i] = u8(i * 13 + 5) }
+	for pair in 0 .. 3 {
+		out[nvm_hw_addr_offset + pair * 2] = mac[pair * 2 + 1]
+		out[nvm_hw_addr_offset + pair * 2 + 1] = mac[pair * 2]
+	}
+	return out
 }
 
 // A Nic wired to a FakeCard, with a pool carved from ordinary memory. The
@@ -258,6 +459,7 @@ fn new_rig() &Rig {
 		host_int_quirk: true
 	}
 	r.card.regs[csr_hw_rev / 4] = 0x00000144
+	r.card.nvm_hw = nvm_image(model_mac)
 	// What the driver asks the PCI layer for decides whether the card may DMA.
 	r.card.bus_master = pci_command_for_polling(0) & 4 != 0
 	return r
