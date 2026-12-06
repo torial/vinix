@@ -602,3 +602,27 @@ minutes (the poll drains the ring); the radio-off and radio-on cycle; how long a
 cold start takes (the log now says `card up in N ms`); and the Settings pane
 itself (the test ISO is built on a release whose Settings does not know the
 adapter, so it will show the old adapter name until the desktop is rebuilt).
+
+## Sixth run on the Vaio (2026-12-06, `vinix-vaio-test6.iso`): the card stays up after bring-up (partial result)
+
+What the photographed `/proc/bootlog | grep -i iwm` shows (the only evidence
+received so far; no photo of Settings, of a second scan or of an idle period):
+- Same sequence as run 5, to the end: INIT image, MAC `0c:8b:fd:dd:58:56`,
+  REGULAR image, 12 of 12 configuration steps, 15 PHY database notifications
+  replayed, scan of 13 channels (firmware says 13 scanned, status 1, 1698 ms,
+  aborted 0), 5 frames kept, 5 networks.
+- The new line is there: `card up in 2715 ms (INIT and REGULAR images,
+  configuration and one scan)`. A cold start therefore takes about 2.7 s on this
+  machine (the scan itself is 1.7 s of that).
+- Networks listed, all on channel 1: a hidden one at -49 dBm, `Torial` at -60,
+  `DIRECT-Na99-TS8200series` at -63, `hug2g292958` at -83, a hidden one at -84;
+  all secure. Consistent with the earlier observation that the owner's
+  2.4 GHz devices are on channel 1. Only channel 1 was heard in two runs; a
+  per-channel frame count in the scan log would settle whether other channels
+  hear nothing or the card does not receive on them.
+
+What this confirms: the `/dev/wlan0` change did not break bring-up on silicon,
+and the log line works. What it does **not** confirm (still open): the device
+node and ioctls, Settings listing the networks, a second scan on the running
+firmware, health after an idle period with the poll draining the ring, and the
+radio off/on cycle. The ISO's Settings is the old release one.
