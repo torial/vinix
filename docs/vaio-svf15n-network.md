@@ -681,3 +681,20 @@ for that reason.
 Boot log of test7 (same bring-up as before, `card up in 2680 ms`, 4 networks all on
 channel 1, `Torial` at -38 dBm): bring-up is stable across boots. The scan, rescan,
 idle and radio parts were not run because Settings could not open the device.
+
+### test8 and test9 (2026-12-06)
+
+- test8 (`vinix-vaio-test8.iso`, sha256 `c4b66e6ae9d826ee6a027ae894db8b38bdfee3366484f4c4582f5d09d3fd2ea8`):
+  test6 plus the `0o666` node mode (and the seat-list entry). Kernel byte-identical to
+  the build; QEMU boot reaches the desktop. Not yet run on the Vaio.
+- test9 (`vinix-vaio-test9.iso`, sha256 `8669d458f81a4817a9846c666918bb6ae485fc977204f41d1bd0dd0d2125b314`):
+  test8 plus the per-channel scan line (`4547804e0`):
+  `iwm: scan by channel (channel:heard/beacons) 1:a/b ... 14:c/d; other numbers x/y; N beacon(s) named a channel other than the one they were heard on`.
+  "Heard" is the PHY info's receive channel, counted for every frame that has PHY info
+  (including ones dropped later); "beacons" is the channel the beacon itself names.
+  Reading it: all frames heard on channel 1 only means the other channels hear nothing;
+  frames heard on several channels but beacons only on 1 means the table is filing
+  them wrongly; a non-zero last count means receive and named channels disagree.
+  Verified: 5 tests, 4 mutants (all killed), kernel compiled, string present in the
+  built kernel, QEMU boot reaches the desktop. The log line is glue and was compiled
+  but not run before hardware.
