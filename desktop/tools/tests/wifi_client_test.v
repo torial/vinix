@@ -163,3 +163,21 @@ fn test_qca9377_open_join_and_retry_after_station_failure() {
 	assert read_wifi_with(mut mock, mut state) == .ok
 	assert !state.station_failed && !state.can_join()
 }
+
+fn test_intel_7260_is_named_from_the_chip_field_can_scan_and_is_never_offered_a_join() {
+	mut mock := wifi_mock_state(true, false)
+	// Control: without the chip ID the adapter is the default, so the test below
+	// is about the ID and not about the fixture.
+	mut state := WifiState{}
+	assert read_wifi_with(mut mock, mut state) == .ok
+	assert state.adapter == .bcm4378
+	wifi_fixture_put_at(mut mock.wifi_status_reply, 8, 0x7260)
+	assert read_wifi_with(mut mock, mut state) == .ok
+	assert state.adapter == .iwm7260 && !state.station_failed
+	assert state.can_scan() // a rescan is allowed
+	assert !state.can_join() // joining is not implemented in the driver
+	// Even in the states where another adapter could join: ready, and "link".
+	wifi_fixture_put_at(mut mock.wifi_status_reply, 0, 5)
+	assert read_wifi_with(mut mock, mut state) == .ok
+	assert !state.can_join()
+}

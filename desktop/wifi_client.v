@@ -38,6 +38,7 @@ enum WifiAdapter {
 	bcm4378
 	qca9377
 	n1
+	iwm7260 // Intel Wireless-N 7260: lists networks, cannot join one yet
 }
 
 struct WifiNetwork {
@@ -98,9 +99,12 @@ fn parse_wifi_status(bytes []u8, writable bool) ?WifiState {
 		|| count > wifi_network_max {
 		return none
 	}
-	// QCA9377 puts the chip ID in the revision field. N1 uses the module field.
+	// QCA9377 and the Intel 7260 put the chip ID in the revision field. N1 uses
+	// the module field.
 	adapter := if wifi_le32(bytes, 8) == 0x9377 {
 		WifiAdapter.qca9377
+	} else if wifi_le32(bytes, 8) == 0x7260 {
+		WifiAdapter.iwm7260
 	} else if bytes[40] == `N` && bytes[41] == `1` && bytes[42] == 0 {
 		WifiAdapter.n1
 	} else {
@@ -292,7 +296,9 @@ fn (s &WifiState) can_scan() bool {
 }
 
 fn (s &WifiState) can_join() bool {
-	return s.can_control() && s.radio_on && !s.scanning
+	// The Intel 7260 driver lists networks but does not join (its join ioctl
+	// answers "not supported"), so no join is offered for it.
+	return s.can_control() && s.radio_on && !s.scanning && s.adapter != .iwm7260
 		&& (s.driver_state == 3 || s.station_failed || (s.driver_state == 5 && s.adapter != .bcm4378))
 }
 
