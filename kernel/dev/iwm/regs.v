@@ -398,4 +398,5 @@ const mgmt_header_bytes = 24
 const mgmt_fixed_bytes = 12 // timestamp 8, interval 2, capability 2
 
 const scan_networks_max = 32
+const chan_slots = 15 // histogram slots: channel 1..14, and slot 0 for any other number
 const scan_deadline_ms = 15000

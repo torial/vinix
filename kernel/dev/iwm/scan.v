@@ -189,6 +189,11 @@ fn signal_strength(energy u32) i16 {
 	return best
 }
 
+// The histogram slot of a channel number: 1..14 are themselves, anything else is slot 0.
+fn chan_slot(channel u16) int {
+	return if channel >= 1 && channel <= 14 { int(channel) } else { 0 }
+}
+
 fn (mut n Nic) scan_mpdu(payload &u8, plen u32) {
 	n.scan.mpdu_seen++
 	// A PHY notification describes exactly the one MPDU after it. Using it for a
@@ -200,6 +205,7 @@ fn (mut n Nic) scan_mpdu(payload &u8, plen u32) {
 		n.scan.mpdu_no_phy++
 		return
 	}
+	n.scan.chan_heard[chan_slot(n.scan.phy_channel)]++
 	if plen < rx_mpdu_header_bytes {
 		n.scan.dropped_short++
 		return
@@ -293,6 +299,8 @@ fn (mut n Nic) take_beacon(frame &u8, length u32, phy_channel u16, rssi i16) {
 		n.scan.dropped_bad++
 		return
 	}
+	n.scan.chan_beacons[chan_slot(found.channel)]++
+	if found.channel != phy_channel { n.scan.ds_differs++ }
 	// An all-zero SSID is how a hidden network is advertised; report it as empty.
 	mut blank := true
 	for i in 0 .. int(found.ssid_len) {

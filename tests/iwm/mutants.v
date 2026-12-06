@@ -71,6 +71,10 @@ const mutants = [
 	Mutant{'a PHY database entry holds only 1024 bytes (the hardware run 4 defect)', 'regs.v', 'const phy_db_entry_bytes = 4084', 'const phy_db_entry_bytes = 1024'},
 	Mutant{'a missing calibration is replayed as an empty section', 'phydb.v', 'if n.phy_db.nch.size == 0 {\n		n.phy_db.skipped_empty++\n	} else if', 'if false {\n		n.phy_db.skipped_empty++\n	} else if'},
 	Mutant{'the firmware error table is never read', 'nic.v', 'if why == .hardware_error && !n.fw_err_ok { n.capture_fw_error() }', ''},
+	Mutant{'the per-channel count of frames heard is never taken', 'scan.v', '	n.scan.chan_heard[chan_slot(n.scan.phy_channel)]++\n', ''},
+	Mutant{'the per-channel count files a beacon under the channel it was heard on, not the one it names', 'scan.v', 'n.scan.chan_beacons[chan_slot(found.channel)]++', 'n.scan.chan_beacons[chan_slot(phy_channel)]++'},
+	Mutant{'the per-channel count says every kept beacon names a different channel', 'scan.v', 'if found.channel != phy_channel { n.scan.ds_differs++ }', 'n.scan.ds_differs++'},
+	Mutant{'the per-channel count sends a channel past 14 to a real slot', 'scan.v', 'channel <= 14 { int(channel) } else { 0 }', 'channel <= 14 { int(channel) } else { 14 }'},
 ]
 
 fn run_suite(root string, work string, mutate Mutant) (int, string) {

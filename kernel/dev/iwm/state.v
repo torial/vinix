@@ -78,6 +78,14 @@ pub mut:
 	dropped_bad     u32 // an element that overruns the frame, or an impossible SSID/address/channel
 	accepted        u32 // beacons and probe responses that updated the table
 	table_full      u32 // accepted frames for a new address with no room left
+	// Per channel (slot 1..14; slot 0 holds any other number): frames the card
+	// reported receiving on it (its PHY info), and beacons and probe responses that
+	// named it themselves. `ds_differs` counts those whose own channel is not the
+	// one they were received on. Together they say whether other channels hear
+	// nothing, or hear things the table then files under channel 1.
+	chan_heard      [chan_slots]u32
+	chan_beacons    [chan_slots]u32
+	ds_differs      u32
 	count           int
 	networks        [scan_networks_max]Network
 	// The last PHY info, which describes the MPDU that follows it.

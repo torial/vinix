@@ -772,3 +772,67 @@ fn test_the_deadline_is_read_from_the_clock_not_counted_in_sleeps() {
 	assert rig.nic.failure == .scan_timeout
 	assert rig.nic.scan.elapsed_ms >= 15000 && rig.nic.scan.elapsed_ms < 15500, '${rig.nic.scan.elapsed_ms} ms'
 }
+
+// ---- the per-channel counts ---------------------------------------------------------
+
+// What the histogram is for: telling "the other channels heard nothing" from "they
+// heard things and the table files them under channel 1".
+
+fn test_the_scan_counts_frames_by_the_channel_they_were_heard_on_and_the_channel_they_name() {
+	mut orphan := aframe(9, beacon_frame(bss(9), 'orphan'.bytes(), 9, false, 8))
+	orphan.no_phy = true // no PHY info: it has no receive channel, so it is heard nowhere
+	rig := scan_with([
+		air_beacon(bss(1), 'a', 1, 40, false),
+		air_beacon(bss(2), 'b', 1, 45, false),
+		air_beacon(bss(3), 'c', 6, 50, false),
+		air_beacon(bss(4), 'd', 11, 55, false),
+		orphan,
+	])
+	s := rig.nic.scan
+	for ch, want in [0, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0] {
+		assert s.chan_heard[ch] == u32(want), 'heard on ${ch}: ${s.chan_heard[ch]}'
+		assert s.chan_beacons[ch] == u32(want), 'beacons naming ${ch}: ${s.chan_beacons[ch]}'
+	}
+	assert s.ds_differs == 0
+	mut total := u32(0)
+	for ch in 0 .. 15 { total += s.chan_heard[ch] }
+	assert total == s.mpdu_seen - s.mpdu_no_phy, 'every frame with PHY info is heard somewhere'
+}
+
+fn test_a_beacon_heard_on_one_channel_and_naming_another_is_counted_under_each() {
+	mut f := air_beacon(bss(1), 'neighbour', 6, 45, false)
+	f.channel = 5 // heard on 5, says it is on 6
+	rig := scan_with([f])
+	s := rig.nic.scan
+	assert s.chan_heard[5] == 1 && s.chan_heard[6] == 0
+	assert s.chan_beacons[6] == 1 && s.chan_beacons[5] == 0
+	assert s.ds_differs == 1
+}
+
+fn test_a_frame_dropped_before_the_table_is_still_counted_as_heard() {
+	mut bad_crc := aframe(3, beacon_frame(bss(1), 'crc'.bytes(), 3, false, 8))
+	bad_crc.status = 2
+	mut short := aframe(3, beacon_frame(bss(2), 'short'.bytes(), 3, false, 8))
+	short.claim = 5
+	rig := scan_with([bad_crc, short])
+	s := rig.nic.scan
+	assert s.chan_heard[3] == 2 && s.dropped_status == 1 && s.dropped_short == 1
+	for ch in 0 .. 15 { assert s.chan_beacons[ch] == 0 }
+	assert s.count == 0
+}
+
+fn test_the_histogram_starts_again_with_each_scan() {
+	mut rig := configured_rig()
+	rig.card.air << air_beacon(bss(1), 'a', 1, 40, false)
+	assert rig.nic.run_scan()
+	assert rig.nic.scan.chan_heard[1] == 1
+	rig.card.air = [air_beacon(bss(2), 'b', 11, 40, false)]
+	assert rig.nic.run_scan()
+	assert rig.nic.scan.chan_heard[1] == 0 && rig.nic.scan.chan_heard[11] == 1
+	assert rig.nic.scan.chan_beacons[1] == 0 && rig.nic.scan.chan_beacons[11] == 1
+}
+
+fn test_channel_numbers_outside_2ghz_go_to_the_catch_all_slot() {
+	assert chan_slot(0) == 0 && chan_slot(1) == 1 && chan_slot(14) == 14
+	assert chan_slot(15) == 0 && chan_slot(36) == 0 && chan_slot(65535) == 0
+}

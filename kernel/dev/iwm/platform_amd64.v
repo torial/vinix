@@ -298,6 +298,13 @@ fn report_scan(nic &Nic) {
 		u64(s.dropped_status), u64(s.dropped_type), u64(s.dropped_bad), u64(s.accepted),
 		u64(s.count), u64(s.table_full), u64(if s.iter_done { 1 } else { 0 }),
 		u64(if s.offload_done { 1 } else { 0 }))
+	// Every channel, including the silent ones: "channel:frames heard/beacons kept".
+	C.kprintf(c'iwm: scan by channel (channel:heard/beacons)')
+	for ch in 1 .. chan_slots {
+		C.kprintf(c' %llu:%llu/%llu', u64(ch), u64(s.chan_heard[ch]), u64(s.chan_beacons[ch]))
+	}
+	C.kprintf(c'; other numbers %llu/%llu; %llu beacon(s) named a channel other than the one they were heard on\n',
+		u64(s.chan_heard[0]), u64(s.chan_beacons[0]), u64(s.ds_differs))
 	shown := if s.count > 16 { 16 } else { s.count }
 	for rank in 0 .. shown {
 		i := nic.nth_strongest(rank)
