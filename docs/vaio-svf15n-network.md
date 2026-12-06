@@ -502,3 +502,37 @@ supplied the missing measurement.
 The "Nothing here has run on silicon" claims in the M3 section above are
 superseded: the REGULAR image's first two configuration steps ran in run 4.
 Steps 3-12 and the scan are still unconfirmed.
+
+## Fifth run on the Vaio (2026-12-06, `vinix-vaio-test5.iso`): configuration and passive scan confirmed on silicon
+
+Bootlog (photo): REGULAR configuration **12 of 12 steps run, 0 refused**,
+auxiliary station status 1, 0 PHY DB commands unanswered. PHY database from
+INIT: 1 configuration, 1 calibration, 4 PAPD groups, 9 TX-power groups, 0 not
+kept; the largest section is **2944 bytes** (the 1024-byte guess of run 4 was
+wrong by almost 3x). NVM: version 0a2a, radio config 33d0, SKU 0005, **0 5 GHz
+channels marked valid in the NVM flags either**, 13 usable 2.4 GHz channels: the
+SKU and the flags agree, so this card is a 2.4 GHz-only 7260 variant, not a
+misread SKU. Scan: 13 channels asked for, firmware says 13 scanned (status 1,
+last channel 13), request answer 0, **1701 ms**, not aborted; 6 PHY-info and 6
+MPDU notifications, 0 without PHY info, 0 short, 0 flagged bad, 0 wrong type, 0
+malformed; 6 kept, 5 networks, completion: iteration 1, offload 1. Networks
+(all reported on channel 1): two hidden (-49 and -50 dBm), `Torial` twice
+(-52 and -63 dBm, two different BSSIDs, both user's own), and a
+`DIRECT-...-TS8200series` printer (-70 dBm).
+
+Confirmed on silicon, therefore: the order DQA switch, auxiliary queue, auxiliary
+station, scan; empty acknowledgements for the new commands; the scan request
+layout (1772 bytes, status word 0); both completion notifications arriving; the
+PHY DB replay of 15 sections up to 2944 bytes; the 15 s deadline (the scan took
+1.7 s). Still not confirmed: the readback fallback and the failure paths other
+than a firmware error.
+
+Open observation (not yet explained): all six frames were heard on channel 1,
+none on 6 or 11. That is plausible if the neighbourhood really is on channel 1
+(both `Torial` access points are the user's own) but unusual; the log does not
+say which channel each PHY-info record named, so "firmware only listened on
+channel 1" and "nothing else is on the air" cannot be told apart from this run.
+A per-channel frame count (from the PHY info) is the cheapest discriminator, and
+a comparison with a phone's channel list is the independent one.
+
+`/dev/wlan0` is not wired yet; the Settings label is still hardcoded.
