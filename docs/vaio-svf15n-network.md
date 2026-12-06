@@ -654,3 +654,30 @@ test7 (`vinix-vaio-test7.iso`, sha256 `d731c182204e363cdcab2f25d53ea8ff4afd04d85
 carries the fix; its kernel is byte-identical to the release-tree build and a QEMU
 boot reaches the desktop with no panic (QEMU has no 7260, so this says nothing
 about the ioctls).
+
+### Correction after the seventh run: the seat list was not the cause
+
+test7 (seat list fixed) still showed "Permission denied", and the owner's photo of
+`ls -l /dev/wlan0` still read `crw------- 1 root root` with `id` = `uid=1000(sean)`.
+The sections above named the missing `wlan0` entry in `seat_device_name` as the
+cause; that was wrong, or at best insufficient. The seat flag only decides **which
+login session** may open a device (`kernel/fs/vfs.v`, `fd_create_from_node`,
+`proc.seat_may_open`); the node's mode bits are checked first. The node was created
+`0o600` root, which refuses uid 1000 whatever the seat says. The other seat devices
+(`fbdev`, `pointer`, `mouse`) and the Apple Wi-Fi node are `0o666`.
+
+Fix: the node is `0o666` (`caed2f334`; `a733278f9` on `vaio-net-rel`), test8. The
+ath10k node is also `0o600` and has the same problem for a signed-in user; not
+changed here because it is not under test.
+
+How the first diagnosis went wrong: I read that a commit existed which made the
+node "a device of the seat", saw the release base lacked it, and stopped there. The
+reasoning fitted the symptom, and I presented it as the cause before testing it.
+The `ls -l` photo is what refuted it. Host tests and QEMU cannot see this class of
+failure (no 7260 in QEMU, and the tests call the packers directly), so the
+hardware run is the only check; the test sheet asks for `ls -l /dev/wlan0` first
+for that reason.
+
+Boot log of test7 (same bring-up as before, `card up in 2680 ms`, 4 networks all on
+channel 1, `Torial` at -38 dBm): bring-up is stable across boots. The scan, rescan,
+idle and radio parts were not run because Settings could not open the device.
