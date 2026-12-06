@@ -402,7 +402,10 @@ fn card_probe(mut dev devcore.Device) bool {
 	// The node exists before the card is started, so a card that fails to start
 	// (or has no microcode) still answers with its state instead of vanishing.
 	if card_box == unsafe { nil } {
-		card_node.stat.mode = stat.ifchr | 0o600
+		// 0o666 because the node is a device of the seat (kernel/fs/devtmpfs.v): the
+		// seat gate decides which login session may open it, and the mode bits still
+		// apply first, so a root-only node would refuse the desktop user (test6, test7).
+		card_node.stat.mode = stat.ifchr | 0o666
 		card_node.stat.rdev = resource.create_dev_id()
 		card_node.stat.blksize = 1518
 		card_box = &resource.Resource(unsafe { &card_node })
