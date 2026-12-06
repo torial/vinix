@@ -626,3 +626,24 @@ and the log line works. What it does **not** confirm (still open): the device
 node and ioctls, Settings listing the networks, a second scan on the running
 firmware, health after an idle period with the poll draining the ring, and the
 radio off/on cycle. The ISO's Settings is the old release one.
+
+### Sixth run, Settings: "Permission denied", no networks (cause: `/dev/wlan0` was root's)
+
+The owner's photo of Settings > Wi-Fi on test6: subtitle "Broadcom BCM4378
+wireless" (the old Settings' default adapter name; it does not know chip 0x7260),
+a red "Permission denied. Wi-Fi controls require write access.", and "Network
+scanning is unavailable until the Wi-Fi device is present." The last line is what
+Settings shows when it could not read the device at all; Settings falls back from
+read-write to read-only only on a permission error, so both opens failed.
+
+Cause: the node is created `0o600` root, and the release kernel's
+`seat_device_name` (kernel/fs/devtmpfs.v) did not list `wlan0`, so a signed-in
+desktop session was refused. The main branch already lists it (commit 7427c449a,
+written for the M1 and "not tried on the hardware yet"); the release base used for
+the test ISOs predates it. test6 therefore never reached the ioctls: **the
+`/dev/wlan0` ioctls, the poll hook and the locking are still unexercised.**
+test7 carries only that one-line change (`174f2e038` on `vaio-net-rel`).
+
+Lesson: the host-side tests and QEMU cannot see a permission problem on a device
+node, because QEMU has no 7260 and the tests call the packers directly. A check
+that the node is openable by the desktop user is now on the test sheet.
