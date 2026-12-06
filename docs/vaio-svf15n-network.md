@@ -647,3 +647,10 @@ test7 carries only that one-line change (`174f2e038` on `vaio-net-rel`).
 Lesson: the host-side tests and QEMU cannot see a permission problem on a device
 node, because QEMU has no 7260 and the tests call the packers directly. A check
 that the node is openable by the desktop user is now on the test sheet.
+
+Confirmed by the owner on the test6 stick: `/dev/wlan0` exists, its mode is
+`crw-------`, and the session's `id` is 1000. That is the cause as stated above.
+test7 (`vinix-vaio-test7.iso`, sha256 `d731c182204e363cdcab2f25d53ea8ff4afd04d850845bbb524ec2a69c46a845`)
+carries the fix; its kernel is byte-identical to the release-tree build and a QEMU
+boot reaches the desktop with no panic (QEMU has no 7260, so this says nothing
+about the ioctls).
