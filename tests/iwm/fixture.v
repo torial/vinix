@@ -91,3 +91,33 @@ fn boot_firmware(big int) Firmware {
 	bytes := boot_fixture(big)
 	return parse_firmware(fixture_blob(bytes)) or { panic('fixture image refused') }
 }
+
+
+// The boot fixture plus the default calibration triggers for the INIT image,
+// which the PHY configuration command carries.
+fn cmd_fixture(dqa bool) []u8 {
+	mut out := boot_fixture(0)
+	fixture_tlv(mut out, 22, le32_bytes([u32(1), 0x00001234, 0x00005678]))
+	if dqa { fixture_tlv(mut out, 30, le32_bytes([u32(0), u32(1) << 12])) }
+	return out
+}
+
+fn cmd_firmware(dqa bool) Firmware {
+	bytes := cmd_fixture(dqa)
+	return parse_firmware(fixture_blob(bytes)) or { panic('fixture image refused') }
+}
+
+fn alive_rig() (&Rig, Firmware) {
+	mut rig := new_rig()
+	fw := cmd_firmware(false)
+	assert rig.nic.boot(&fw, .init)
+	return rig, fw
+}
+
+fn clean(rig &Rig) {
+	assert rig.card.rejected == 0, rig.card.reject_why
+	assert rig.card.locked_prph == 0
+	assert rig.nic.locks == 0
+	assert rig.card.rx_dropped == 0
+}
+

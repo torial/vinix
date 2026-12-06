@@ -6,34 +6,6 @@
 // model can say no at all.
 module iwm
 
-// The boot fixture plus the default calibration triggers for the INIT image,
-// which the PHY configuration command carries.
-fn cmd_fixture(dqa bool) []u8 {
-	mut out := boot_fixture(0)
-	fixture_tlv(mut out, 22, le32_bytes([u32(1), 0x00001234, 0x00005678]))
-	if dqa { fixture_tlv(mut out, 30, le32_bytes([u32(0), u32(1) << 12])) }
-	return out
-}
-
-fn cmd_firmware(dqa bool) Firmware {
-	bytes := cmd_fixture(dqa)
-	return parse_firmware(fixture_blob(bytes)) or { panic('fixture image refused') }
-}
-
-fn alive_rig() (&Rig, Firmware) {
-	mut rig := new_rig()
-	fw := cmd_firmware(false)
-	assert rig.nic.boot(&fw, .init)
-	return rig, fw
-}
-
-fn clean(rig &Rig) {
-	assert rig.card.rejected == 0, rig.card.reject_why
-	assert rig.card.locked_prph == 0
-	assert rig.nic.locks == 0
-	assert rig.card.rx_dropped == 0
-}
-
 fn test_post_alive_sets_the_queue_up_the_way_the_reference_does() {
 	mut rig, _ := alive_rig()
 	assert rig.nic.post_alive()
@@ -102,18 +74,20 @@ fn test_the_init_commands_run_and_the_mac_comes_out_unswapped() {
 	assert rig.nic.stage == .calibrated && rig.nic.failure == .none
 	for i in 0 .. 6 { assert rig.nic.mac[i] == model_mac[i] }
 	assert rig.nic.nvm_bytes == 1024
-	assert rig.card.commands == [cmd_bt_config, cmd_nvm_access, cmd_tx_ant_config, cmd_phy_config]
+	assert rig.card.commands == [cmd_bt_config, cmd_nvm_access, cmd_nvm_access, cmd_tx_ant_config, cmd_phy_config]
 	// Bluetooth coexistence: WiFi mode, the high-band-retention module.
 	assert rig.card.bodies[0] == [u8(3), 0, 0, 0, 0x10, 0, 0, 0]
 	// NVM: read, cache target, HW section, offset 0, 2 KiB.
 	assert rig.card.bodies[1] == [u8(0), 0, 0, 0, 0, 0, 0x00, 0x08]
+	// The SW section: the same read, section 1.
+	assert rig.card.bodies[2] == [u8(0), 0, 1, 0, 0, 0, 0x00, 0x08]
 	// Transmit antennas come from the firmware's PHY SKU (0x00330018: chains 0 and 1).
-	assert rig.card.bodies[2] == [u8(3), 0, 0, 0]
+	assert rig.card.bodies[3] == [u8(3), 0, 0, 0]
 	// PHY config: the SKU, then the INIT image's flow and event triggers.
-	assert rig.card.bodies[3] == le32_bytes([u32(0x00330018), 0x00001234, 0x00005678])
-	assert rig.nic.phy_db_notifs == 2 && rig.nic.init_complete_seen
+	assert rig.card.bodies[4] == le32_bytes([u32(0x00330018), 0x00001234, 0x00005678])
+	assert rig.nic.phy_db_notifs == u32(rig.card.phy_db_set.len) && rig.nic.init_complete_seen
 	assert rig.nic.radio_enabled
-	assert rig.nic.stray_responses == 0 && rig.nic.commands_sent == 4
+	assert rig.nic.stray_responses == 0 && rig.nic.commands_sent == 5
 	clean(rig)
 }
 
@@ -125,7 +99,7 @@ fn test_a_blocked_radio_still_reads_the_mac_but_does_not_calibrate() {
 	assert rig.nic.run_init_commands()
 	assert rig.nic.stage == .nvm_read && !rig.nic.radio_enabled
 	for i in 0 .. 6 { assert rig.nic.mac[i] == model_mac[i] }
-	assert rig.card.commands == [cmd_bt_config, cmd_nvm_access]
+	assert rig.card.commands == [cmd_bt_config, cmd_nvm_access, cmd_nvm_access]
 	clean(rig)
 }
 
@@ -148,7 +122,7 @@ fn test_the_queue_works_with_the_dynamic_queue_layout() {
 	assert rig.nic.run_init_commands()
 	assert rig.nic.stage == .calibrated
 	assert rig.card.regs[fh_mem_cbbc_queue(0) / 4] == u32(rig.nic.tx_desc.bus >> 8)
-	assert rig.card.commands.len == 4
+	assert rig.card.commands.len == 5
 	clean(rig)
 }
 
@@ -193,7 +167,7 @@ fn test_a_notification_dressed_as_an_answer_is_not_accepted() {
 fn test_a_duplicate_answer_is_counted_and_does_not_confuse_the_next_command() {
 	rig, ok := run_with(fn (mut c FakeCard) { c.twice = true })
 	assert ok && rig.nic.stage == .calibrated
-	assert rig.nic.stray_responses == 4 // one extra answer per command
+	assert rig.nic.stray_responses == 5 // one extra answer per command
 	for i in 0 .. 6 { assert rig.nic.mac[i] == model_mac[i] }
 }
 

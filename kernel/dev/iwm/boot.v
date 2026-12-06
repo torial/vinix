@@ -25,6 +25,11 @@ fn (mut n Nic) prepare_memory() bool {
 	n.sched = n.pool.carve(u64(max_queues) * scd_bc_bytes_per_queue, 1024) or { return n.fail(.out_of_memory) }
 	n.cmd_bufs = n.pool.carve(u64(tx_ring_count) * cmd_slot_bytes, 256) or { return n.fail(.out_of_memory) }
 	n.resp = n.pool.carve(rbuf_size, 16) or { return n.fail(.out_of_memory) }
+	// M3: the auxiliary queue's descriptor ring (scan frames; a passive scan
+	// sends none, but the card is told where it is), and buffers for commands
+	// too large for a slot.
+	n.aux_ring = n.pool.carve(u64(tx_ring_count) * u64(tfd_bytes), 256) or { return n.fail(.out_of_memory) }
+	n.large_bufs = n.pool.carve(u64(large_cmd_buffers) * large_cmd_bytes, 256) or { return n.fail(.out_of_memory) }
 	for i in 0 .. rx_queue_size {
 		unsafe {
 			*(&u32(n.rx_desc.virt + u64(i) * 4)) = u32((n.rx_bufs.bus + u64(i) * rbuf_size) >> 8)
@@ -86,8 +91,10 @@ fn (mut n Nic) nic_tx_init() bool {
 	if !n.nic_lock() { return n.fail(.nic_lock_timeout) }
 	n.prph_write(scd_txfact, 0)
 	n.wr(fh_kw_mem_addr, u32(n.kw.bus >> 4))
-	// Only the command queue has a ring so far.
+	// The command queue and the auxiliary queue have rings; data queues come with
+	// association (M4).
 	n.wr(fh_mem_cbbc_queue(n.cmd_queue), u32(n.tx_desc.bus >> 8))
+	n.wr(fh_mem_cbbc_queue(aux_queue_dqa), u32(n.aux_ring.bus >> 8))
 	ok := n.prph_set(scd_gp_ctrl, scd_gp_ctrl_auto_active_mode | scd_gp_ctrl_enable_31_queues)
 	n.nic_unlock()
 	if !ok { return n.fail(.nic_lock_timeout) }
@@ -275,6 +282,21 @@ pub fn (mut n Nic) boot(fw &Firmware, image ImageType) bool {
 	n.phy_db_notifs = 0
 	n.error_notifs = 0
 	n.commands_sent = 0
+	n.large_cur = 0
+	n.pend_group = 0
+	n.lenient_misses = 0
+	// These hold kilobytes; clear them in place rather than building a temporary.
+	unsafe { C.memset(voidptr(&n.scan), 0, sizeof(ScanState)) }
+	n.cfg = ConfigReport{}
+	n.scan_capa = fw.scan_channels
+	n.scan_last_antenna = 0
+	if image == .init {
+		// A fresh INIT run produces a fresh database and channel list; the
+		// REGULAR boot that follows must keep them.
+		unsafe { C.memset(voidptr(&n.phy_db), 0, sizeof(PhyDb)) }
+		n.chan_ok = false
+		n.chan_failure = .none
+	}
 	if !fw.usable() { return n.fail(.firmware_unusable) }
 	n.phy_config = fw.phy_sku
 	n.calib_flow = fw.calibration[int(image)].flow_trigger
@@ -284,6 +306,8 @@ pub fn (mut n Nic) boot(fw &Firmware, image ImageType) bool {
 	// A new run starts with empty command and scheduler tables.
 	unsafe {
 		C.memset(n.tx_desc.virt, 0, n.tx_desc.bytes)
+		C.memset(n.aux_ring.virt, 0, n.aux_ring.bytes)
+		C.memset(n.large_bufs.virt, 0, n.large_bufs.bytes)
 		C.memset(n.sched.virt, 0, n.sched.bytes)
 	}
 	n.hw_rev = n.rd(csr_hw_rev)

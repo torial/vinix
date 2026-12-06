@@ -74,9 +74,11 @@ fn stage_name(s Stage) &char {
 		.firmware_uploaded { c'firmware uploaded, before releasing the CPU' }
 		.cpu_released { c'CPU released, waiting for alive' }
 		.alive { c'alive, before the command queue was set up' }
-		.queue_ready { c'command queue ready, before reading the MAC address' }
+		.queue_ready { c'command queue ready, before reading the MAC address (INIT) or configuring (REGULAR)' }
 		.nvm_read { c'MAC address read, before calibration finished' }
 		.calibrated { c'INIT calibration complete' }
+		.configured { c'REGULAR image configured, before the scan finished' }
+		.scanned { c'scan complete' }
 	}
 }
 
@@ -98,6 +100,9 @@ fn failure_name(f Failure) &char {
 		.response_malformed { c'an answer from the firmware made no sense' }
 		.nvm_invalid { c'the NVM data was not usable (bad status, or an implausible MAC)' }
 		.calib_timeout { c'the INIT firmware never reported calibration complete' }
+		.scan_timeout { c'the scan never reported completion within its deadline (it was aborted)' }
+		.no_channel_list { c'the NVM gave no usable channel list, so there was nothing to scan' }
+		.unsupported_firmware { c'this firmware needs a queue layout the driver does not implement' }
 	}
 }
 
@@ -164,6 +169,93 @@ fn run_card() {
 	}
 	C.kprintf(c'iwm: REGULAR firmware alive with its command queue ready (queue %llu)\n',
 		u64(card_nic.cmd_queue))
+	if !card_nic.configure_regular() {
+		report_failure(c'REGULAR configuration', &card_nic)
+		report_config(&card_nic)
+		return
+	}
+	report_config(&card_nic)
+	if !card_nic.run_scan() {
+		report_failure(c'scan', &card_nic)
+		report_scan(&card_nic) // whatever was heard before it went wrong
+		return
+	}
+	report_scan(&card_nic)
+}
+
+// What the REGULAR-image configuration did: every step's outcome, so a refused
+// step is named rather than leaving a later failure to be puzzled over; what the
+// card's PHY database and channel list held.
+fn refused_steps(mask u32) u32 {
+	mut count := u32(0)
+	for bit in 0 .. 32 {
+		if mask & (u32(1) << bit) != 0 { count++ }
+	}
+	return count
+}
+
+fn report_config(nic &Nic) {
+	C.kprintf(c'iwm: REGULAR configuration: %llu of 12 step(s) run, %llu refused or unanswered; auxiliary station status %llx (1 is success), %llu PHY DB command(s) unanswered\n',
+		u64(nic.cfg.steps_run), u64(refused_steps(nic.cfg.failed_mask)), u64(nic.cfg.add_sta_status),
+		u64(nic.lenient_misses))
+	for step in u32(1) .. u32(13) {
+		if nic.cfg.failed_mask & (u32(1) << (step - 1)) != 0 {
+			C.kprintf(c'iwm:   step %llu (%s) was refused or got no answer\n', u64(step),
+				config_step_name(step))
+		}
+	}
+	if nic.cfg.first_failed != 0 {
+		C.kprintf(c'iwm:   first problem: step %llu (%s): %s\n', u64(nic.cfg.first_failed),
+			config_step_name(nic.cfg.first_failed), failure_name(nic.cfg.first_failure))
+	}
+	cfg, nch, papd, txp := nic.phy_db_counts()
+	C.kprintf(c'iwm: PHY database from INIT: %llu configuration, %llu calibration, %llu PAPD group(s), %llu TX-power group(s); %llu notification(s) not kept (type %llu, group %llu, length %llu)\n',
+		u64(cfg), u64(nch), u64(papd), u64(txp),
+		u64(nic.phy_db.rejected_type + nic.phy_db.rejected_group + nic.phy_db.rejected_length),
+		u64(nic.phy_db.rejected_type), u64(nic.phy_db.rejected_group),
+		u64(nic.phy_db.rejected_length))
+	if nic.chan_ok {
+		low, high := nic.usable_channels()
+		C.kprintf(c'iwm: NVM SW section: version %04llx, radio config %04llx, SKU %04llx (2.4 GHz %s, 5 GHz %s); %llu usable 2.4 GHz and %llu usable 5 GHz channel(s)\n',
+			u64(nic.nvm_version), u64(nic.nvm_radio_cfg), u64(nic.nvm_sku),
+			if nic.nvm_sku & nvm_sku_band_24ghz != 0 { c'on' } else { c'off' },
+			if nic.nvm_sku & nvm_sku_band_52ghz != 0 { c'on' } else { c'off' }, u64(low), u64(high))
+	} else {
+		C.kprintf(c'iwm: NVM SW section not usable: %s\n', failure_name(nic.chan_failure))
+	}
+}
+
+// What the scan heard. Names come off the air, so anything that is not a plain
+// printable character is shown as '?': a neighbour's access point must not be
+// able to put escape sequences or line breaks into the log.
+fn report_scan(nic &Nic) {
+	s := &nic.scan
+	status := if nic.stage == .scanned { c'completed' } else { c'DID NOT COMPLETE' }
+	C.kprintf(c'iwm: scan %s: %llu channel(s) asked for, firmware says %llu scanned (status %llu, last channel %llu), request answer %llu, %llu ms, aborted %llu\n',
+		status, u64(s.requested), u64(s.scanned), u64(s.status), u64(s.last_channel),
+		u64(s.answer_status), u64(s.elapsed_ms), u64(if s.aborted { 1 } else { 0 }))
+	C.kprintf(c'iwm: scan frames: %llu PHY info, %llu frame(s) [%llu without PHY info, %llu too short, %llu flagged bad by the card, %llu not beacons or probe responses, %llu malformed]; %llu kept, %llu network(s), %llu dropped for a full table; completion: iteration %llu, offload %llu\n',
+		u64(s.phy_seen), u64(s.mpdu_seen), u64(s.mpdu_no_phy), u64(s.dropped_short),
+		u64(s.dropped_status), u64(s.dropped_type), u64(s.dropped_bad), u64(s.accepted),
+		u64(s.count), u64(s.table_full), u64(if s.iter_done { 1 } else { 0 }),
+		u64(if s.offload_done { 1 } else { 0 }))
+	shown := if s.count > 16 { 16 } else { s.count }
+	for rank in 0 .. shown {
+		i := nic.nth_strongest(rank)
+		if i < 0 { break }
+		net := &s.networks[i]
+		mut name := [33]u8{}
+		for k in 0 .. int(net.ssid_len) {
+			ch := net.ssid[k]
+			name[k] = if ch >= 0x20 && ch < 0x7f { ch } else { u8(`?`) }
+		}
+		band := if net.channel <= 14 { c'2.4' } else { c'5' }
+		C.kprintf(c'iwm:   #%llu  %.*s  ch %llu (%s GHz)  %lld dBm  %02llx:%02llx:%02llx:%02llx:%02llx:%02llx  %s%s\n',
+			u64(rank + 1), i32(net.ssid_len), &name[0], u64(net.channel), band, i64(net.rssi),
+			u64(net.bssid[0]), u64(net.bssid[1]), u64(net.bssid[2]), u64(net.bssid[3]),
+			u64(net.bssid[4]), u64(net.bssid[5]), if net.secure { c'secure' } else { c'open' },
+			if net.ssid_len == 0 { c' (hidden)' } else { c'' })
+	}
 }
 
 fn load_firmware() ?Firmware {

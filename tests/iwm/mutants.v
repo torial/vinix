@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: ISC
+// v run tests/iwm/mutants.v
+//
+// Does the suite notice the bugs it exists to catch? Each mutant puts one real
+// defect into a fresh copy of the driver (a dropped bounds check, a stale value
+// reused, a step skipped) and runs the whole suite on the copy. The baseline must
+// pass first; every mutant must then FAIL ON AN ASSERTION. Anything else is
+// reported and makes this program exit non-zero:
+//   SURVIVED  the suite stayed green with the bug in: the suite cannot see it
+//   INVALID   the mutation text was not found exactly once, or the copy did not
+//             compile: the mutant never ran, so it proves nothing
+//   CRASHED   the suite died without an assertion (a hang or a fault); the bug is
+//             noticed, but by luck, so it is listed separately
+//
+// The mutants are the actual defects, written as the code a hurried change would
+// leave, not cosmetic edits: a gentle mutation passes because the test is weak,
+// not because the guard is strong.
+module main
+
+import os
+
+struct Mutant {
+	name string
+	file string
+	old  string
+	new  string
+}
+
+const mutants = [
+	Mutant{'PHY database is not replayed to the REGULAR image', 'config.v', 'n.config_step(n.send_phy_db())', 'n.config_step(true)'},
+	Mutant{'a command too big for its slot is built in the slot anyway', 'cmd.v', 'if total > cmd_slot_bytes {', 'if total > cmd_slot_bytes + 100000 {'},
+	Mutant{'wide header states the wrong payload length', 'cmd.v', 'if group != 0 { store_half(buf, 4, u16(len)) }', 'if group != 0 { store_half(buf, 4, u16(len + 1)) }'},
+	Mutant{'DQA switch sent without its group', 'config.v', 'send_cmd_ex(cmd_dqa_enable, group_data_path,', 'send_cmd_ex(cmd_dqa_enable, 0,'},
+	Mutant{'frame CRC is not checked', 'scan.v', 'if status & rx_mpdu_status_crc_ok == 0 || status & rx_mpdu_status_overrun_ok == 0 {', 'if status & rx_mpdu_status_overrun_ok == 0 {'},
+	Mutant{'frame overrun flag is not checked', 'scan.v', 'if status & rx_mpdu_status_crc_ok == 0 || status & rx_mpdu_status_overrun_ok == 0 {', 'if status & rx_mpdu_status_crc_ok == 0 {'},
+	Mutant{'PHY info is reused for the next frame', 'scan.v', '	n.scan.have_phy = false\n	if !had_phy {', '	if !had_phy {'},
+	Mutant{'an element may run past the end of the frame', 'scan.v', 'if size > length - at { // the element runs past the frame', 'if size > length { // the element runs past the frame'},
+	Mutant{'an SSID longer than 32 bytes is accepted', 'scan.v', '				if size > 32 {\n					n.scan.dropped_bad++', '				if size > 255 {\n					n.scan.dropped_bad++'},
+	Mutant{'the 5 GHz SKU bit is ignored', 'nvm.v', 'if index >= nvm_num_2ghz_channels && n.nvm_sku & nvm_sku_band_52ghz == 0 { return false }', ''},
+	Mutant{'the beacon\'s own channel is ignored', 'scan.v', 'if ds_channel != 0 { found.channel = ds_channel }', ''},
+	Mutant{'a hidden beacon erases a known name', 'scan.v', 'if found.ssid_len == 0 && old.ssid_len != 0 {', 'if false {'},
+	Mutant{'the network table can overflow', 'scan.v', 'if n.scan.count >= scan_networks_max {', 'if n.scan.count >= scan_networks_max + 8 {'},
+	Mutant{'a repeated address adds a second entry', 'scan.v', 'if n.scan.networks[i].bssid == found.bssid {', 'if false {'},
+	Mutant{'the frame length is not checked against the notification', 'scan.v', 'rx_mpdu_header_bytes + length + 4 > plen', 'false'},
+	Mutant{'a scan that never ends is called a success', 'scan.v', 'if !(n.scan.iter_done || n.scan.offload_done) {', 'if false {'},
+	Mutant{'receive buffers are not handed back', 'cmd.v', '	if any { n.restock(closed) }', '	if any && false { n.restock(closed) }'},
+	Mutant{'a step the card refuses ends the whole sequence', 'config.v', 'return !n.failure.path_broken()', 'return false'},
+	Mutant{'ranking repeats a network that ties', 'scan.v', 'return ra > rb || (ra == rb && a <= b)', 'return ra > rb'},
+	Mutant{'the scan lists no channels', 'scan.v', 'if !n.channel_usable(i) { continue }\n		entry', 'if true { continue }\n		entry'},
+	Mutant{'PHY database sections are stored under the wrong group', 'phydb.v', 'group = load_half(payload, 4)', 'group = 0'},
+	Mutant{'a scan before configuration is allowed', 'scan.v', 'if n.stage != .configured { return n.fail(.response_malformed) }', ''},
+	Mutant{'the origin bit is required for scan frames', 'cmd.v', '	match code {\n		notif_rx_phy {', '	match code & u8(if qid & rx_origin_firmware != 0 { 0xff } else { 0 }) {\n		notif_rx_phy {'},
+]
+
+fn run_suite(root string, work string, mutate Mutant) (int, string) {
+	os.rmdir_all(work) or {}
+	os.mkdir_all(work) or { panic(err) }
+	for name in os.ls(root + '/kernel/dev/iwm') or { panic(err) } {
+		if !name.ends_with('.v') || name.starts_with('platform_') { continue }
+		os.cp(root + '/kernel/dev/iwm/' + name, work + '/' + name) or { panic(err) }
+	}
+	for name in os.ls(root + '/tests/iwm') or { panic(err) } {
+		if !name.ends_with('.v') || name == 'run.v' || name == 'mutants.v' { continue }
+		os.cp(root + '/tests/iwm/' + name, work + '/' + name) or { panic(err) }
+	}
+	os.write_file(work + '/v.mod', "Module { name: 'iwm_fixture' }") or { panic(err) }
+	if mutate.file != '' {
+		path := work + '/' + mutate.file
+		text := os.read_file(path) or { panic(err) }
+		if text.count(mutate.old) != 1 {
+			return -1, 'mutation text found ${text.count(mutate.old)} times in ${mutate.file}, want exactly 1'
+		}
+		os.write_file(path, text.replace(mutate.old, mutate.new)) or { panic(err) }
+	}
+	vexe := os.getenv_opt('V') or { @VEXE }
+	res := os.execute('timeout 600 ${vexe} -nocache -gc none -manualfree -cc clang test ${work} 2>&1')
+	return res.exit_code, res.output
+}
+
+fn main() {
+	root := os.real_path(os.join_path(os.dir(@FILE), '..', '..'))
+	work := os.join_path(os.temp_dir(), 'vinix-iwm-mut-${os.getpid()}')
+	defer { os.rmdir_all(work) or {} }
+	code, out := run_suite(root, work, Mutant{})
+	if code != 0 {
+		eprintln('BASELINE IS NOT GREEN (exit ${code}); no mutant result would mean anything.\n${out}')
+		exit(2)
+	}
+	if out.count('OK ') < 4 {
+		eprintln('BASELINE ran fewer than 4 test files; refusing to report.\n${out}')
+		exit(2)
+	}
+	println('baseline: green')
+	only := os.getenv('MUT_ONLY') // run just the mutants whose name contains this
+	mut bad := 0
+	mut ran := 0
+	for m in mutants {
+		if only != '' && !m.name.contains(only) { continue }
+		ran++
+		c, o := run_suite(root, work, m)
+		mut verdict := ''
+		if c == -1 {
+			verdict = 'INVALID  ${o}'
+		} else if c == 0 {
+			verdict = 'SURVIVED'
+		} else if o.contains(': fn test_') {
+			verdict = 'killed' // V names the test and the failed assertion
+		} else if o.contains('V panic: fixed array index out of range') {
+			// The bug is an overflow the guard exists to stop, and the suite's own
+			// bounds check noticed it. Counts as killed, but is labelled: a kernel
+			// built without bounds checks would not have noticed.
+			verdict = 'killed (by a bounds panic)'
+		} else if o.contains('error:') {
+			verdict = 'INVALID  did not compile'
+		} else {
+			verdict = 'CRASHED  (exit ${c}) without a failed assertion'
+		}
+		if !verdict.starts_with('killed') || only != '' {
+			if !verdict.starts_with('killed') { bad++ }
+			lines := o.split_into_lines()
+			mut from := 0
+			for i, l in lines {
+				if l.contains('FAIL') || l.contains('panic') { from = i; break }
+			}
+			to := if lines.len > from + 14 { from + 14 } else { lines.len }
+			println(lines[from..to].join('\n'))
+		}
+		println('${verdict:-9} ${m.name}')
+	}
+	println('${ran - bad} of ${ran} mutants killed by a failed assertion')
+	if bad > 0 { exit(1) }
+}

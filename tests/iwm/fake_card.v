@@ -14,6 +14,26 @@ mut:
 	bytes []u8
 }
 
+// One frame on the air: where it is heard, how strongly (the energy word), the
+// frame itself, and the receive status the card appends. `claim` overrides the
+// length the MPDU header states (-1: the real one); `trunc` cuts that many bytes
+// off the notification's end; `no_phy` omits the PHY-info notification before it.
+struct AirFrame {
+mut:
+	channel u16
+	energy  u32
+	frame   []u8
+	status  u32 = 3
+	claim   int = -1
+	trunc   int
+	no_phy  bool
+}
+
+struct PendingFrame {
+	code    u8
+	payload []u8
+}
+
 struct FakeCard {
 mut:
 	regs  [4096]u32
@@ -45,8 +65,11 @@ mut:
 	// the slot's byte count filled in before the doorbell. Anything less and it
 	// ignores the doorbell, as silicon does; `rejected` and `reject_why` say so.
 	nvm_hw         []u8 // the HW NVM section this card holds
+	nvm_sw         []u8 // the SW section: version, SKU and the channel flags
 	radio_blocked  bool // the radio switch forbids transmitting
-	phy_db_count   int = 2
+	// What the INIT image reports as its PHY database, one notification payload
+	// each, sent after the PHY configuration command.
+	phy_db_set     [][]u8
 	// Faults on the answers.
 	no_responses   bool // never answer a command
 	skew_idx       bool // answer with the wrong slot index
@@ -61,6 +84,33 @@ mut:
 	nvm_section    u16  // add this to the section the NVM answer claims
 	no_init_complete bool // calibration starts but never completes
 	sched_mismatch bool // the scheduler register disagrees with the alive notification
+
+	// M3. Rules the model enforces because the reference driver follows that
+	// order; that silicon enforces them too is NOT established.
+	dqa_enabled   bool
+	aux_enabled   bool // SCD_QUEUE_CFG for the auxiliary queue was accepted
+	aux_sta       bool // ADD_STA for the auxiliary station was accepted
+	phy_ctx       int  // PHY contexts added
+	pool_bytes    u64  // the DMA pool's size: a buffer pointer outside it is a fault
+	groups        []u8 // the group byte of each command accepted
+	// Fault injection for the M3 commands.
+	add_sta_status  u32 = 1 // what ADD_STA answers; 1 is success
+	no_scan_answer  bool
+	no_scan_done    bool // the scan frames arrive but neither completion notification
+	only_offload    bool // only the offload-complete notification, not the iteration one
+	refuse_phy_db   bool // answer PHY_DB with the failure flag
+	refuse_dqa      bool // answer the DQA switch with the failure flag (its code is 0, so fail_code cannot name it)
+	// The radio: frames heard during a scan, in the order they arrive. They are
+	// held until the host has posted receive buffers, as the card's FIFO would.
+	air             []AirFrame
+	pending         []PendingFrame
+	scan_requests   [][]u8
+	scan_channels   []int // channels the last scan request listed
+	scan_flags      u32
+	scan_aborts     int
+	scan_latency_ms int = 4000 // how long a scan takes before anything is heard
+	scan_not_before u64
+	rx_plain        bool // scan frames arrive without the origin bit
 
 	// What the host-command side saw.
 	rx_closed   u32 // receive buffers the card has filled, ever
@@ -103,6 +153,11 @@ fn fake_read(cookie voidptr, reg u32) u32 {
 			v := c.regs[reg / 4]
 			return if c.radio_blocked { v & ~gp_cntrl_hw_rf_kill_sw } else { v | gp_cntrl_hw_rf_kill_sw }
 		}
+		csr_int {
+			// The driver polls this; it is where held frames get their turn.
+			c.pump()
+			return c.regs[reg / 4]
+		}
 		else { return c.regs[reg / 4] }
 	}
 }
@@ -133,6 +188,11 @@ fn fake_write(cookie voidptr, reg u32, value u32) {
 				// A reset empties the scheduler and the queues, so each boot must
 				// set them up again; the receive ring starts over too.
 				c.prph.clear()
+				c.dqa_enabled = false
+				c.aux_enabled = false
+				c.aux_sta = false
+				c.phy_ctx = 0
+				c.pending = []
 				c.rx_closed = 0
 				c.q_next = [32]u32{}
 				c.regs[hbus_targ_wrptr / 4] = 0
@@ -168,6 +228,7 @@ fn fake_write(cookie voidptr, reg u32, value u32) {
 				c.service_dma()
 			}
 			if reg == fh_mem_rcsr_chnl0_config { c.rx_enabled = value & fh_rcsr_rx_config_chnl_en_enable != 0 }
+			if reg == fh_rscsr_chnl0_wptr { c.pump() } // the host posted buffers
 		}
 	}
 }
@@ -335,12 +396,18 @@ fn (mut c FakeCard) doorbell(value u32) {
 		hi_n_len := u32(unsafe { *(&u16(c.virt(tfd + u64(tfd_tb_offset) + 4))) })
 		length := hi_n_len >> 4
 		bus := u64(lo) | (u64(hi_n_len & 0xf) << 32)
-		if length < 4 || length > u32(cmd_header_bytes + cmd_payload_max) {
+		if length < 4 || length > u32(cmd_total_max) {
 			c.reject('slot ${idx}: command length ${length}')
+			continue
+		}
+		// A buffer pointer the card cannot reach is an IOMMU fault, not a command.
+		if bus < c.pool_bus || bus + u64(length) > c.pool_bus + c.pool_bytes {
+			c.reject('slot ${idx}: buffer ${bus:x} (+${length}) lies outside the DMA pool')
 			continue
 		}
 		cmd := unsafe { &u8(c.virt(bus)) }
 		code := unsafe { cmd[0] }
+		group := unsafe { cmd[1] }
 		hdr_idx := unsafe { cmd[2] }
 		hdr_q := unsafe { cmd[3] }
 		if u32(hdr_idx) != idx || u32(hdr_q) != q {
@@ -352,11 +419,26 @@ fn (mut c FakeCard) doorbell(value u32) {
 			c.reject('slot ${idx}: no byte count written before the doorbell')
 			continue
 		}
-		mut body := []u8{len: int(length) - cmd_header_bytes}
-		for i in 0 .. body.len { body[i] = unsafe { cmd[cmd_header_bytes + i] } }
+		// A command with a group uses the wide header, which says how long its
+		// payload is; the descriptor's length must agree with it.
+		hdr := if group == 0 { u32(cmd_header_bytes) } else { u32(cmd_header_wide_bytes) }
+		if length < hdr {
+			c.reject('slot ${idx}: command shorter than its header')
+			continue
+		}
+		if group != 0 {
+			claimed := u32(unsafe { *(&u16(c.virt(bus + 4))) })
+			if claimed != length - hdr {
+				c.reject('slot ${idx}: wide header says ${claimed} payload bytes, descriptor says ${length - hdr}')
+				continue
+			}
+		}
+		mut body := []u8{len: int(length - hdr)}
+		for i in 0 .. body.len { body[i] = unsafe { cmd[hdr + u32(i)] } }
 		c.commands << code
+		c.groups << group
 		c.bodies << body.clone()
-		c.respond(code, u8(idx), u8(q), body)
+		c.respond(code, group, u8(idx), u8(q), body)
 	}
 }
 
@@ -371,19 +453,100 @@ fn (mut c FakeCard) answer(code u8, idx u8, q u8, flags u8, payload []u8) {
 	if c.twice { c.deliver(code, flags, i, qq, payload) }
 }
 
-fn (mut c FakeCard) respond(code u8, idx u8, q u8, body []u8) {
-	flags := if code == c.fail_code && c.fail_code != 0 { cmd_flag_failed } else { u8(0) }
+// A frame the firmware starts on its own (a notification, not an answer). With
+// `rx_plain` it leaves the origin bit off, to check nothing relies on it.
+fn (mut c FakeCard) queue_notification(code u8, payload []u8) {
+	c.pending << PendingFrame{ code: code, payload: payload }
+}
+
+// Hand over as many held notifications as there are receive buffers for, in
+// order. The card's FIFO holds the rest until the host posts more buffers, and
+// nothing is delivered before the scan's dwell time has passed.
+fn (mut c FakeCard) pump() {
+	if c.pending.len == 0 || c.time < c.scan_not_before { return }
+	mut taken := 0
+	for taken < c.pending.len {
+		available := (c.regs[fh_rscsr_chnl0_wptr / 4] - c.rx_closed) & u32(rx_queue_size - 1)
+		if available == 0 { break }
+		p := c.pending[taken]
+		qid := if c.rx_plain { u8(0) } else { rx_origin_firmware }
+		c.deliver(p.code, 0, 0, qid, p.payload)
+		taken++
+	}
+	if taken > 0 { c.pending = c.pending[taken..].clone() }
+}
+
+fn (mut c FakeCard) phy_payload(f AirFrame) []u8 {
+	mut p := []u8{len: rx_phy_info_bytes}
+	put16(p.data, u32(rx_phy_flags_offset), if f.channel <= 14 { rx_phy_band_24 } else { u16(0) })
+	put16(p.data, u32(rx_phy_channel_offset), f.channel)
+	put32(p.data, u32(rx_phy_energy_offset), f.energy)
+	return p
+}
+
+fn (mut c FakeCard) mpdu_payload(f AirFrame) []u8 {
+	claim := if f.claim >= 0 { f.claim } else { f.frame.len }
+	mut p := []u8{len: rx_mpdu_header_bytes + f.frame.len + 4}
+	put16(p.data, 0, u16(claim))
+	for i in 0 .. f.frame.len { p[rx_mpdu_header_bytes + i] = f.frame[i] }
+	put32(p.data, u32(rx_mpdu_header_bytes + f.frame.len), f.status)
+	if f.trunc > 0 && f.trunc < p.len { p = p[..p.len - f.trunc].clone() }
+	return p
+}
+
+// The scan request, checked the way the firmware would: it must have the size
+// the reference sends, ask for channels, and come after the queue, station and
+// DQA set-up. The channels it lists decide which of the frames on the air are
+// heard. Returns false for a request the card refuses.
+fn (mut c FakeCard) take_scan(body []u8) bool {
+	c.scan_requests << body.clone()
+	if !c.dqa_enabled || !c.aux_enabled || !c.aux_sta { return false }
+	if body.len != scan_req_fixed_bytes + 40 * scan_channel_cfg_bytes + scan_probe_req_bytes { return false }
+	n := int(body[4])
+	if n == 0 || n > 40 { return false }
+	c.scan_flags = u32(body[12]) | u32(body[13]) << 8 | u32(body[14]) << 16 | u32(body[15]) << 24
+	c.scan_channels = []
+	for i in 0 .. n {
+		at := scan_req_fixed_bytes + i * scan_channel_cfg_bytes
+		c.scan_channels << int(u16(body[at + 4]) | u16(body[at + 5]) << 8)
+	}
+	return true
+}
+
+fn (mut c FakeCard) start_scan() {
+	c.pending = []
+	for f in c.air {
+		if f.channel !in c.scan_channels { continue }
+		if !f.no_phy { c.queue_notification(notif_rx_phy, c.phy_payload(f)) }
+		c.queue_notification(notif_rx_mpdu, c.mpdu_payload(f))
+	}
+	if !c.no_scan_done {
+		if !c.only_offload {
+			c.queue_notification(notif_scan_iter_complete, [u8(c.scan_channels.len), 0, 0, u8(c.scan_channels[c.scan_channels.len - 1])])
+		}
+		c.queue_notification(notif_scan_offload_complete, [u8(0), 0, 0, 0])
+	}
+	c.scan_not_before = c.time + u64(c.scan_latency_ms) * 1000000
+}
+
+fn (mut c FakeCard) respond(code u8, group u8, idx u8, q u8, body []u8) {
+	mut flags := if code == c.fail_code && c.fail_code != 0 { cmd_flag_failed } else { u8(0) }
+	flags |= group
 	match code {
 		cmd_nvm_access {
-			want := u32(body[6]) | u32(body[7]) << 8
+			if group != 0 { c.answer(code, idx, q, cmd_flag_failed | group, []) return }
+			section := u16(body[2]) | u16(body[3]) << 8
+			offset := int(u16(body[4]) | u16(body[5]) << 8)
+			want := int(u16(body[6]) | u16(body[7]) << 8)
+			image := if section == nvm_section_sw { c.nvm_sw } else { c.nvm_hw }
 			mut data := []u8{}
-			for i in 0 .. int(want) {
-				if i < c.nvm_hw.len { data << c.nvm_hw[i] }
+			for i in 0 .. want {
+				if offset + i < image.len { data << image[offset + i] }
 			}
 			mut p := []u8{len: 8}
-			put16(p.data, 0, 0 + c.nvm_offset)
+			put16(p.data, 0, u16(offset) + c.nvm_offset)
 			put16(p.data, 2, u16(data.len) + c.nvm_extra_len)
-			put16(p.data, 4, nvm_section_hw + c.nvm_section)
+			put16(p.data, 4, section + c.nvm_section)
 			put16(p.data, 6, c.nvm_status)
 			if c.nvm_short && data.len > 4 { data = data[..data.len - 4] }
 			p << data
@@ -391,14 +554,61 @@ fn (mut c FakeCard) respond(code u8, idx u8, q u8, body []u8) {
 		}
 		cmd_phy_config {
 			c.answer(code, idx, q, flags, [])
-			for _ in 0 .. c.phy_db_count {
-				c.deliver(notif_calib_phy_db, 0, 0, rx_origin_firmware, [u8(1), 0, 4, 0, 9, 9, 9, 9])
+			for entry in c.phy_db_set {
+				c.deliver(notif_calib_phy_db, 0, 0, rx_origin_firmware, entry)
 			}
 			if !c.no_init_complete {
 				c.deliver(notif_init_complete, 0, 0, rx_origin_firmware, [u8(0), 0, 0, 0])
 			}
 		}
-		cmd_bt_config, cmd_tx_ant_config {
+		cmd_bt_config, cmd_tx_ant_config, cmd_power_table, cmd_thermal_backoff {
+			c.answer(code, idx, q, flags, [])
+		}
+		cmd_dqa_enable {
+			// Only the data-path group's DQA switch exists under this code.
+			ok := !c.refuse_dqa && group == group_data_path && body.len == 4 && body[0] == 0 && body[1] == 0
+			if ok { c.dqa_enabled = true }
+			c.answer(code, idx, q, if ok { flags } else { flags | cmd_flag_failed }, [])
+		}
+		cmd_phy_db {
+			size := if body.len >= 4 { int(u16(body[2]) | u16(body[3]) << 8) } else { -1 }
+			ok := !c.refuse_phy_db && size == body.len - 4
+			c.answer(code, idx, q, if ok { flags } else { flags | cmd_flag_failed }, [])
+		}
+		cmd_scd_queue_cfg {
+			ok := c.dqa_enabled && body.len == 12 && body[1] == aux_sta_id && body[3] == u8(aux_queue_dqa) &&
+				body[4] == 1
+			if ok { c.aux_enabled = true }
+			c.answer(code, idx, q, if ok { flags } else { flags | cmd_flag_failed }, [])
+		}
+		cmd_add_sta {
+			ok := c.aux_enabled && body.len == add_sta_cmd_bytes && body[16] == aux_sta_id &&
+				(u32(body[40]) | u32(body[41]) << 8) == (u32(1) << aux_queue_dqa) && body[4] == u8(mac_index_aux)
+			if !ok {
+				c.answer(code, idx, q, flags | cmd_flag_failed, [])
+				return
+			}
+			if c.add_sta_status & 0xff == add_sta_success { c.aux_sta = true }
+			mut p := []u8{len: 4}
+			put32(p.data, 0, c.add_sta_status)
+			c.answer(code, idx, q, flags, p)
+		}
+		cmd_phy_context {
+			ok := body.len == phy_context_cmd_bytes && body[4] == u8(fw_ctxt_action_add) && body[0] < u8(num_phy_ctx)
+			if ok { c.phy_ctx++ }
+			c.answer(code, idx, q, if ok { flags } else { flags | cmd_flag_failed }, [])
+		}
+		cmd_scan_request {
+			ok := c.take_scan(body)
+			if c.no_scan_answer { return }
+			mut p := []u8{len: 4}
+			put32(p.data, 0, if ok { u32(1) } else { u32(0) })
+			c.answer(code, idx, q, if ok { flags } else { flags | cmd_flag_failed }, p)
+			if ok { c.start_scan() }
+		}
+		cmd_scan_abort {
+			c.scan_aborts++
+			c.pending = []
 			c.answer(code, idx, q, flags, [])
 		}
 		else {
@@ -407,11 +617,95 @@ fn (mut c FakeCard) respond(code u8, idx u8, q u8, body []u8) {
 	}
 }
 
+// ---- what is on the air -----------------------------------------------------------
+
+// A beacon (or, with subtype 5, a probe response) from `bssid`: header, fixed
+// fields, then the SSID, the supported rates and the DS parameter element.
+fn beacon_frame(bssid []u8, ssid []u8, channel u8, secure bool, subtype u8) []u8 {
+	mut f := []u8{len: 36}
+	f[0] = subtype << 4
+	for i in 0 .. 6 {
+		f[4 + i] = 0xff
+		f[10 + i] = bssid[i]
+		f[16 + i] = bssid[i]
+	}
+	f[32] = 100 // beacon interval, 100 TU
+	f[34] = if secure { u8(0x11) } else { u8(0x01) } // ESS (+ privacy)
+	f << [u8(0), u8(ssid.len)]
+	f << ssid
+	f << [u8(1), 4, 0x82, 0x84, 0x8b, 0x96]
+	if channel != 0 { f << [u8(3), 1, channel] }
+	return f
+}
+
+// One chain heard at `dbm` below zero (the firmware reports it positive).
+fn energy_for(dbm u8) u32 { return u32(dbm) }
+
+fn air_beacon(bssid []u8, ssid string, channel u8, rssi_dbm u8, secure bool) AirFrame {
+	return AirFrame{
+		channel: u16(channel)
+		energy:  energy_for(rssi_dbm)
+		frame:   beacon_frame(bssid, ssid.bytes(), channel, secure, 8)
+		status:  3
+		claim:   -1
+	}
+}
+
 fn put16(buf &u8, offset u32, value u16) {
 	unsafe {
 		buf[offset] = u8(value)
 		buf[offset + 1] = u8(value >> 8)
 	}
+}
+
+// What the INIT image's PHY database looks like: the configuration, the
+// non-channel calibration, four PAPD groups and nine transmit-power groups,
+// 15 notifications in the order the firmware sends them.
+fn default_phy_db() [][]u8 {
+	mut set := [][]u8{}
+	entry := fn (kind u16, data []u8) []u8 {
+		mut p := []u8{len: 4}
+		put16(p.data, 0, kind)
+		put16(p.data, 2, u16(data.len))
+		p << data
+		return p
+	}
+	set << entry(phy_db_cfg, [u8(0xc1), 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8])
+	set << entry(phy_db_calib_nch, [u8(0xd1), 0xd2, 0xd3, 0xd4])
+	for g in 0 .. 4 {
+		mut data := [u8(g), 0]
+		for i in 0 .. 10 { data << u8(0x40 + g * 16 + i) }
+		set << entry(phy_db_calib_papd, data)
+	}
+	for g in 0 .. 9 {
+		mut data := [u8(g), 0]
+		for i in 0 .. 14 { data << u8(0x80 + g * 8 + i) }
+		set << entry(phy_db_calib_txp, data)
+	}
+	return set
+}
+
+// A SW section as a 7260 with both bands enabled would hold: 2.4 GHz channels
+// 1-13 valid and active (14 absent), the lower 5 GHz channels active, 52-144
+// passive with radar detection, and 149-165 active.
+fn nvm_sw_image(sku u16) []u8 {
+	mut out := []u8{len: 256}
+	put16(out.data, u32(nvm_sw_version_word * 2), 0x0b01)
+	put16(out.data, u32(nvm_sw_radio_cfg_word * 2), 0x0123)
+	put16(out.data, u32(nvm_sw_sku_word * 2), sku)
+	for i in 0 .. nvm_channel_count {
+		mut flags := u16(0)
+		ch := int(nvm_channel_number(i))
+		if ch == 14 {
+			flags = 0
+		} else if ch <= 13 || (ch >= 36 && ch <= 48) || ch >= 149 {
+			flags = nvm_channel_valid | nvm_channel_active
+		} else {
+			flags = nvm_channel_valid | nvm_channel_radar
+		}
+		put16(out.data, u32(nvm_sw_channels_byte + i * 2), flags)
+	}
+	return out
 }
 
 // The address the model's NVM holds, and the HW section that carries it: a
@@ -460,6 +754,9 @@ fn new_rig() &Rig {
 	}
 	r.card.regs[csr_hw_rev / 4] = 0x00000144
 	r.card.nvm_hw = nvm_image(model_mac)
+	r.card.nvm_sw = nvm_sw_image(nvm_sku_band_24ghz | nvm_sku_band_52ghz)
+	r.card.phy_db_set = default_phy_db()
+	r.card.pool_bytes = pool_bytes_needed
 	// What the driver asks the PCI layer for decides whether the card may DMA.
 	r.card.bus_master = pci_command_for_polling(0) & 4 != 0
 	return r

@@ -120,10 +120,32 @@ fn (mut n Nic) handle_frame(code u8, flags u8, idx u8, qid u8, payload &u8, plen
 	if code == notif_alive {
 		return n.take_alive(payload, plen)
 	}
+	// Received radio frames, their PHY info and the scan-complete notifications
+	// never answer a host command, and whether the card marks them as unsolicited
+	// is not something to depend on: they are told apart by their code alone.
+	match code {
+		notif_rx_phy {
+			n.scan_phy(payload, plen)
+			return false
+		}
+		notif_rx_mpdu {
+			n.scan_mpdu(payload, plen)
+			return false
+		}
+		notif_scan_iter_complete {
+			n.scan_iter_complete(payload, plen)
+			return false
+		}
+		notif_scan_offload_complete {
+			n.scan_offload_complete(payload, plen)
+			return false
+		}
+		else {}
+	}
 	if qid & rx_origin_firmware == 0 {
 		group := flags & 0x3f
 		if n.pend_active && !n.pend_done && qid == u8(n.cmd_queue) && u32(idx) == n.pend_idx &&
-			code == n.pend_code && group == 0 {
+			code == n.pend_code && group == n.pend_group {
 			if plen > u32(n.resp.bytes) {
 				n.stray_responses++
 				return false
@@ -143,6 +165,7 @@ fn (mut n Nic) handle_frame(code u8, flags u8, idx u8, qid u8, payload &u8, plen
 		}
 		notif_calib_phy_db {
 			n.phy_db_notifs++
+			n.phy_db_store(payload, plen)
 		}
 		notif_error {
 			n.error_notifs++
@@ -227,29 +250,54 @@ fn (mut n Nic) update_sched(idx u32) {
 // reference does on the 7000 family, so the card cannot go to sleep with a
 // command in flight.
 fn (mut n Nic) send_cmd(code u8, data &u8, len u32) bool {
+	return n.send_cmd_ex(code, 0, data, len, false)
+}
+
+// The general form. A command with a group uses the wide 8-byte header. One
+// that does not fit its 512-byte slot is built in a large buffer and described
+// by the same single buffer pointer, exactly as the reference does (it does not
+// split a command over several pointers). The scheduler's byte count is the
+// same constant for every command, as in the reference.
+//
+// `lenient` is for the commands the reference sends without waiting (the PHY
+// database, the thermal back-off): the answer is waited for briefly so the card
+// is not put to sleep with the command in flight, but its absence is counted
+// in lenient_misses, not treated as a failure. The firmware's failure flag still is.
+fn (mut n Nic) send_cmd_ex(code u8, group u8, data &u8, len u32, lenient bool) bool {
 	n.last_cmd_code = code
-	if n.pend_active || len > cmd_payload_max || n.cmd_bufs.bus == 0 {
+	hdr := if group == 0 { u32(cmd_header_bytes) } else { u32(cmd_header_wide_bytes) }
+	total := hdr + len
+	if n.pend_active || total > cmd_total_max || n.cmd_bufs.bus == 0 || n.large_bufs.bus == 0 {
 		return n.fail(.command_refused)
 	}
 	if !n.nic_lock() { return n.fail(.nic_lock_timeout) }
 	idx := n.cmd_cur
-	slot := unsafe { n.cmd_bufs.virt + u64(idx) * cmd_slot_bytes }
-	slot_bus := n.cmd_bufs.bus + u64(idx) * cmd_slot_bytes
+	mut buf := unsafe { n.cmd_bufs.virt + u64(idx) * cmd_slot_bytes }
+	mut buf_bus := n.cmd_bufs.bus + u64(idx) * cmd_slot_bytes
+	mut room := u64(cmd_slot_bytes)
+	if total > cmd_slot_bytes {
+		which := u64(n.large_cur & u32(large_cmd_buffers - 1))
+		n.large_cur++
+		buf = unsafe { n.large_bufs.virt + which * large_cmd_bytes }
+		buf_bus = n.large_bufs.bus + which * large_cmd_bytes
+		room = large_cmd_bytes
+	}
 	unsafe {
-		C.memset(slot, 0, cmd_slot_bytes)
-		slot[0] = code
-		slot[1] = 0
-		slot[2] = u8(idx)
-		slot[3] = u8(n.cmd_queue)
-		if len > 0 { C.memcpy(slot + cmd_header_bytes, data, len) }
+		C.memset(buf, 0, room)
+		buf[0] = code
+		buf[1] = group
+		buf[2] = u8(idx)
+		buf[3] = u8(n.cmd_queue)
+		if group != 0 { store_half(buf, 4, u16(len)) } // wide header: length; reserved and version stay 0
+		if len > 0 { C.memcpy(buf + hdr, data, len) }
 	}
 	tfd := unsafe { n.tx_desc.virt + u64(idx) * u64(tfd_bytes) }
 	unsafe {
 		C.memset(tfd, 0, tfd_bytes)
 		tfd[tfd_num_tbs_offset] = 1
 	}
-	store_word(tfd, tfd_tb_offset, u32(slot_bus))
-	store_half(tfd, tfd_tb_offset + 4, u16(((slot_bus >> 32) & 0xf) | (u64(cmd_header_bytes + len) << 4)))
+	store_word(tfd, tfd_tb_offset, u32(buf_bus))
+	store_half(tfd, tfd_tb_offset + 4, u16(((buf_bus >> 32) & 0xf) | (u64(total) << 4)))
 	n.update_sched(idx)
 	n.hw.barrier()
 	n.pend_active = true
@@ -257,12 +305,14 @@ fn (mut n Nic) send_cmd(code u8, data &u8, len u32) bool {
 	n.pend_failed = false
 	n.pend_idx = idx
 	n.pend_code = code
+	n.pend_group = group
 	n.resp_len = 0
 	n.cmd_cur = (idx + 1) & u32(tx_ring_count - 1)
 	n.commands_sent++
 	n.wr(hbus_targ_wrptr, (n.cmd_queue << 8) | n.cmd_cur)
 	mut hw_error := false
-	for _ in 0 .. 1000 { // one second
+	patience := if lenient { 100 } else { 1000 } // milliseconds
+	for _ in 0 .. patience {
 		_ = n.poll_rx()
 		if n.pend_done { break }
 		if n.rd(csr_int) & (int_bit_hw_err | int_bit_sw_err) != 0 {
@@ -276,9 +326,21 @@ fn (mut n Nic) send_cmd(code u8, data &u8, len u32) bool {
 	n.pend_active = false
 	n.nic_unlock()
 	if hw_error { return n.fail(.hardware_error) }
-	if !done { return n.fail(.command_timeout) }
+	if !done {
+		if lenient {
+			n.lenient_misses++
+			return true
+		}
+		return n.fail(.command_timeout)
+	}
 	if failed { return n.fail(.command_failed) }
 	return true
+}
+
+// The first 32-bit word of the answer, the status most commands put there.
+fn (n &Nic) resp_word() u32 {
+	if n.resp_len < 4 { return 0 }
+	return n.frame_word(n.resp.virt, 0)
 }
 
 fn (mut n Nic) send_bt_config() bool {
@@ -304,28 +366,13 @@ fn (mut n Nic) send_phy_config() bool {
 
 // ---- NVM -----------------------------------------------------------------------
 
-// Read the first 2 KiB of the HW section and take the MAC address from it.
-// The answer is checked field by field before any of it is believed: the
-// section, the offset, the length against both what was asked and what
-// arrived, and that the data reaches far enough to hold an address.
+// Read the first 2 KiB of the HW section and take the MAC address from it. The
+// answer is checked by nvm_read, then that the data reaches far enough to hold
+// an address.
 fn (mut n Nic) read_nvm_mac() bool {
-	mut body := [8]u8{}
-	body[0] = 0 // read
-	body[1] = 0 // target: cache
-	store_half(&body[0], 2, nvm_section_hw)
-	store_half(&body[0], 4, 0)
-	store_half(&body[0], 6, nvm_read_bytes)
-	if !n.send_cmd(cmd_nvm_access, &body[0], 8) { return false }
-	if n.resp_len < nvm_response_header { return n.fail(.response_malformed) }
-	r := n.resp.virt
-	offset := load_half(r, 0)
-	length := load_half(r, 2)
-	section := load_half(r, 4)
-	n.nvm_status = load_half(r, 6)
-	if n.nvm_status != 0 { return n.fail(.nvm_invalid) }
-	if section != nvm_section_hw || offset != 0 || length > nvm_read_bytes { return n.fail(.response_malformed) }
-	if n.resp_len < nvm_response_header + u32(length) { return n.fail(.response_malformed) }
+	length := n.nvm_read(nvm_section_hw, 0, nvm_read_bytes) or { return false }
 	if u32(length) < u32(nvm_hw_addr_offset) + 6 { return n.fail(.nvm_invalid) }
+	r := n.resp.virt
 	// The HW section stores the address as little-endian 16-bit words, so each
 	// pair of bytes is swapped.
 	at := u32(nvm_response_header + nvm_hw_addr_offset)
@@ -337,7 +384,7 @@ fn (mut n Nic) read_nvm_mac() bool {
 		n.mac[4] = r[at + 5]
 		n.mac[5] = r[at + 4]
 	}
-	n.nvm_bytes = u32(length)
+	n.nvm_bytes = length
 	if !mac_plausible(n.mac) { return n.fail(.nvm_invalid) }
 	n.stage = .nvm_read
 	return true
@@ -374,11 +421,23 @@ pub fn (mut n Nic) run_init_commands() bool {
 	if !n.post_alive() { return false }
 	if !n.send_bt_config() { return false }
 	if !n.read_nvm_mac() { return false }
+	if !n.read_channels() { return false }
 	n.radio_enabled = n.rd(csr_gp_cntrl) & gp_cntrl_hw_rf_kill_sw != 0
 	if !n.radio_enabled { return true } // calibration needs the radio; the MAC is known
 	if !n.send_tx_ant_config() { return false }
 	if !n.send_phy_config() { return false }
 	if !n.wait_calibration() { return false }
+	// The PHY database notifications come before the completion one, but do not
+	// rely on it: it has to be complete before the REGULAR image is given it.
+	n.drain_rx(50)
 	n.stage = .calibrated
 	return true
+}
+
+// Keep reading what the card sends for a while, restocking as it goes.
+fn (mut n Nic) drain_rx(milliseconds int) {
+	for _ in 0 .. milliseconds {
+		_ = n.poll_rx()
+		n.delay(1000)
+	}
 }

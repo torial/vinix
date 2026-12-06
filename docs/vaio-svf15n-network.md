@@ -330,3 +330,94 @@ What this shows:
 - Still not exercised on silicon: the readback fallback for firmware chunks
   (all six chunks were confirmed by status bits), the failure paths, and
   anything after the REGULAR image is alive (scan is M3).
+
+## M3: configure the REGULAR image and scan (2026-12-05)
+
+Done against the card model only. **Nothing here has run on silicon yet**: the
+fourth run (`vinix-vaio-test4.iso`) is the first. The bootlog now continues after
+`REGULAR firmware alive with its command queue ready` with, in order:
+
+1. `iwm: REGULAR configuration: N of 12 step(s) run, M refused or unanswered; auxiliary station status S (1 is success), K PHY DB command(s) unanswered`,
+   then one `step N (name) was refused or got no answer` line per failed step.
+2. `iwm: PHY database from INIT: ...` (how many sections of each kind were kept
+   and replayed, and how many notifications could not be kept, by reason).
+3. `iwm: NVM SW section: version, radio config, SKU (2.4 GHz on/off, 5 GHz on/off); N usable 2.4 GHz and M usable 5 GHz channel(s)`.
+4. `iwm: scan completed|DID NOT COMPLETE: ...`, then `iwm: scan frames: ...`
+   (every counter of where frames went), then up to 16 networks, strongest
+   first: `#rank  SSID  ch N (band)  -X dBm  bssid  secure|open`.
+
+SSIDs come off the air, so the log shows anything that is not printable ASCII as
+`?`.
+
+What it does:
+- **INIT image** (extra): reads the NVM SW section (SKU at word 2; 39 channel
+  flag words from byte 0x40) and stores every PHY DB notification (type,
+  length, data; per-group for PAPD and TX power). Notifications that cannot be
+  kept are counted by reason, never dropped silently.
+- **REGULAR image**, in the order of OpenBSD's `iwm_init_hw`: TX antennas, PHY
+  database (configuration, calibration, PAPD groups, TX-power groups), PHY
+  configuration, BT coexistence, the DQA switch (wide 8-byte header, group 5),
+  the auxiliary queue (`SCD_QUEUE_CFG`), the auxiliary station (`ADD_STA` v7,
+  44 bytes), three PHY contexts, thermal back-off, device power mode.
+  A step the firmware refuses is recorded in a bit mask and the next step
+  still runs, so one run names every refused step. A step that gets no answer,
+  or a card that flags an error, ends the sequence.
+- **Large commands**: a command that does not fit its 512-byte slot (the PHY DB
+  entries and the 1932-byte scan request) is built in one of four 4 KiB
+  buffers and described by the same single buffer pointer, as the reference
+  does. The descriptor's length field is 12 bits.
+- **Scan**: one passive LMAC scan over every usable NVM channel (1-13, 36-165
+  where the SKU enables 5 GHz), nothing transmitted. Completion is the
+  iteration-complete or the offload-complete notification; the deadline is 15 s
+  and a timeout sends a scan abort. Received frames come as a PHY-info
+  notification then an MPDU notification; both are dispatched by code, not by
+  the origin bit on the queue byte, because that marking is not known to hold
+  for them.
+
+Left out on purpose: station TX queues and beacon filter (association, M4),
+MCC (this firmware has no LAR), UMAC scan config (no UMAC scan), LTR, and the
+non-DQA queue layout (refused with a named failure; the hardware's firmware
+uses DQA).
+
+Everything received is radio input anyone nearby can send. The parser checks
+every element against what is left of the frame, caps SSIDs at 32 bytes, takes
+the channel from the beacon's own DS element (falling back to where it was
+heard), normalises hidden SSIDs to empty without letting a later hidden beacon
+erase a name learnt from a probe response, spends each PHY-info record on
+exactly one frame, rejects multicast and zero addresses, and keeps a fixed
+32-entry table (overflow is counted). Nothing allocates.
+
+Model assumptions that silicon has not confirmed (a hardware result that
+disagrees with one of these is information, not necessarily a driver bug):
+- The order the model enforces (DQA switch, then auxiliary queue, then station,
+  then scan) is the reference driver's order; whether the firmware really
+  refuses a different order is unknown.
+- Answers to the new commands are modelled as empty acknowledgements, except
+  `ADD_STA` (a status word, success = 1) and the scan request (a status word).
+- Scan frames are dispatched by code; if the firmware marks them as unsolicited
+  they are handled the same way, and a test covers both.
+- PHY DB commands are sent without insisting on an answer in time (as the
+  reference sends them without waiting); the count of unanswered ones is in the log.
+- The 15-second deadline against a passive scan of about 39 channels (about
+  4-5 s expected) is a guess about dwell behaviour.
+- The scan request layout (1932 bytes, `SCAN_REQUEST_CMD` with the version-7
+  fixed part) comes from the reference driver and this firmware's capability
+  flags; a wrong layout would show as a refused scan request, with the status
+  word in the log.
+
+Tests: `tests/iwm/m3_test.v` (33 tests; 80 across the suite): the configure order and every body,
+PHY DB replay order regardless of arrival order, notifications that cannot be
+kept, a large command byte for byte (the model faults a buffer outside the DMA
+pool or a length that disagrees with the wide header), refused steps and the
+dependants they take down, a card that stops answering, the channel list and the
+SKU gate, the request layout field by field, a scan finding networks on both
+bands with a control for a channel that is not listed, a scan that never ends,
+and attackers on the receive path (overrunning elements, 33-byte SSIDs, hidden
+networks, truncated and over-claiming frames, CRC and overrun flags, multicast
+and zero addresses, wrong frame types, an MPDU with no PHY info, a DS channel
+that disagrees with where it was heard, duplicates, a full table, 900 frames
+through a 256-buffer ring).
+
+`tests/iwm/mutants.v` runs 23 injected bugs against the suite (see the
+header of that file for what counts as killed). Run it with
+`v run tests/iwm/mutants.v`.

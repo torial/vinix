@@ -64,6 +64,8 @@ pub enum Stage {
 	queue_ready // post-alive done: the command queue is live
 	nvm_read    // the card's MAC address is known
 	calibrated  // the INIT image reported its calibration complete
+	configured  // the REGULAR image has been configured (M3)
+	scanned     // a scan ran to its completion notification
 }
 
 pub enum Failure {
@@ -83,6 +85,9 @@ pub enum Failure {
 	response_malformed // an answer arrived whose contents do not make sense
 	nvm_invalid        // the NVM data read back is not usable (for instance a bad MAC)
 	calib_timeout      // the INIT image never reported its calibration complete
+	scan_timeout       // a scan started but never reported completion
+	no_channel_list    // the NVM held no usable channel list, so there is nothing to scan
+	unsupported_firmware // this firmware needs a layout the driver does not implement
 }
 
 // PCI COMMAND register bits the card needs. Memory decoding lets the CPU reach
@@ -162,6 +167,24 @@ pub mut:
 	umac_error_table  u32
 	notifications     u32 // other notifications seen while waiting
 	last_notification u8
+
+	// M3: the PHY database and channel list from the INIT image, then the scan.
+	phy_db         PhyDb
+	nvm_sku        u16
+	nvm_version    u16
+	nvm_radio_cfg  u16
+	chan_flags     [nvm_channel_count]u16
+	chan_ok        bool // the SW section was read and its channel list parsed
+	chan_failure   Failure
+	aux_ring       Region
+	large_bufs     Region
+	large_cur      u32
+	pend_group     u8
+	lenient_misses u32
+	cfg            ConfigReport
+	scan           ScanState
+	scan_capa      u32 // how many channels the firmware can scan in one request
+	scan_last_antenna u32
 
 	// Progress counters, kept so a failed run can say how far it got.
 	sections_loaded u32

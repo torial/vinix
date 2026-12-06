@@ -238,7 +238,6 @@ const tfd_tb_offset = 4
 // Host commands. Each sits in a 4-byte header {code, group/flags, index, queue}
 // followed by its payload, in a slot of the command buffer ring.
 const cmd_header_bytes = 4
-const cmd_payload_max = 320
 const cmd_slot_bytes = 512
 const cmd_flag_failed = u8(0x40)
 const rx_origin_firmware = u8(0x80) // set on the queue byte of unsolicited notifications
@@ -262,3 +261,125 @@ const nvm_response_header = 8
 const fw_phy_cfg_tx_chain_pos = u32(16)
 const fw_phy_cfg_tx_chain = u32(0xf) << 16
 const capa_dqa = u32(12)
+
+// ---- M3: configuring the REGULAR image and scanning -------------------------------
+
+// Commands. Legacy ones have a 4-byte header; those with a group (DQA's) use the
+// wide 8-byte header.
+const cmd_add_sta = u8(0x18)
+const cmd_phy_context = u8(0x08)
+const cmd_scd_queue_cfg = u8(0x1d)
+const cmd_scan_request = u8(0x51)
+const cmd_scan_abort = u8(0x52)
+const cmd_phy_db = u8(0x6c)
+const cmd_power_table = u8(0x77)
+const cmd_thermal_backoff = u8(0x7e)
+const cmd_dqa_enable = u8(0x00)
+const group_data_path = u8(5)
+const cmd_header_wide_bytes = 8
+
+// Notifications.
+const notif_scan_offload_complete = u8(0x6d)
+const notif_scan_iter_complete = u8(0xe7)
+const notif_rx_phy = u8(0xc0)
+const notif_rx_mpdu = u8(0xc1)
+
+// A command larger than its 512-byte slot is built in one of a few 4 KiB buffers
+// and described by the same single buffer pointer. Four of them mean a command
+// the card answers late is not overwritten by the next large one.
+const large_cmd_buffers = 4
+const large_cmd_bytes = 4096
+const cmd_total_max = 4095 // the descriptor's length field is 12 bits
+
+// The auxiliary queue (scan frames) and station, in the DQA layout.
+const aux_queue_dqa = u32(1)
+const aux_sta_id = u8(1)
+const mac_index_aux = u32(4)
+const tx_fifo_mcast = u8(5)
+const max_tid_count = u8(8)
+const add_sta_success = u32(1)
+const add_sta_status_mask = u32(0xff)
+const add_sta_cmd_bytes = 44 // ADD_STA_CMD_API_S_VER_7: this firmware has no STA_TYPE API
+const fw_ctxt_action_add = u32(1)
+const num_phy_ctx = 3
+const phy_band_24 = u8(1)
+const phy_context_cmd_bytes = 36
+const device_power_save_enable = u16(1)
+
+// PHY database: what the INIT image computes and the REGULAR image wants back.
+const phy_db_cfg = u16(1)
+const phy_db_calib_nch = u16(2)
+const phy_db_calib_papd = u16(4)
+const phy_db_calib_txp = u16(5)
+const phy_db_max_type = u16(6)
+const phy_db_papd_groups = 9
+const phy_db_txp_groups = 9
+const phy_db_entry_bytes = 1024
+
+// NVM: the SW section carries the SKU (which bands are enabled) and per-channel
+// flags; word offsets from OpenBSD's IWM_NVM_* for the 7000 family.
+const nvm_section_sw = u16(1)
+const nvm_sw_version_word = 0
+const nvm_sw_radio_cfg_word = 1
+const nvm_sw_sku_word = 2
+const nvm_sw_channels_byte = 0x40 // word 0x20
+const nvm_channel_count = 39
+const nvm_num_2ghz_channels = 14
+const nvm_sku_band_24ghz = u16(1) << 0
+const nvm_sku_band_52ghz = u16(1) << 1
+const nvm_channel_valid = u16(1) << 0
+const nvm_channel_active = u16(1) << 3 // clear = passive only
+const nvm_channel_radar = u16(1) << 4
+
+// Channel numbers in the order the NVM lists their flags (a function, not a
+// table, so nothing is allocated): 1-14, 36-64, 100-144, 149-165.
+fn nvm_channel_number(index int) u8 {
+	if index < 14 { return u8(index + 1) }
+	if index < 22 { return u8(36 + 4 * (index - 14)) }
+	if index < 34 { return u8(100 + 4 * (index - 22)) }
+	return u8(149 + 4 * (index - 34))
+}
+
+// Scan: LMAC_SCAN request layout (SCAN_REQUEST_CMD_API_S_VER_1 with fixed part
+// VER_7), all little endian.
+const scan_probe_option_max = 20
+const scan_req_fixed_bytes = 764
+const scan_channel_cfg_bytes = 16
+const scan_probe_req_bytes = 528 // 4 segment descriptors (16 bytes) + 512 of frame
+const scan_probe_buf_bytes = 512
+const scan_flag_pass_all = u32(1) << 0
+const scan_flag_passive = u32(1) << 1
+const scan_flag_iter_complete = u32(1) << 3
+const scan_flag_extended_dwell = u32(1) << 7
+const scan_channel_partial = u32(1) << 28
+const scan_priority_high = u32(2)
+const mac_filter_accept_grp = u32(1) << 2
+const mac_filter_in_beacon = u32(1) << 6
+const tx_cmd_flg_bt_dis = u32(1) << 12
+const tx_cmd_flg_seq_ctl = u32(1) << 13
+const rate_6m_plcp = u32(13)
+const rate_mcs_ant_pos = u32(14)
+const phy_rx_chain_driver_force_pos = u32(0)
+const phy_rx_chain_valid_pos = u32(1)
+const phy_rx_chain_force_sel_pos = u32(4)
+const phy_rx_chain_force_mimo_sel_pos = u32(7)
+const phy_rx_chain_cnt_pos = u32(10)
+const phy_rx_chain_mimo_cnt_pos = u32(12)
+const fw_phy_cfg_rx_chain_pos = u32(20)
+const fw_phy_cfg_rx_chain = u32(0xf) << 20
+
+// Receive: PHY info (68 bytes) precedes each MPDU; the MPDU is a 4-byte length
+// header, the frame, then a 32-bit status.
+const rx_phy_info_bytes = 68
+const rx_phy_channel_offset = 22
+const rx_phy_flags_offset = 20
+const rx_phy_energy_offset = 28 // non_cfg_phy[1]
+const rx_mpdu_header_bytes = 4
+const rx_mpdu_status_crc_ok = u32(1) << 0
+const rx_mpdu_status_overrun_ok = u32(1) << 1
+const rx_phy_band_24 = u16(1) << 0
+const mgmt_header_bytes = 24
+const mgmt_fixed_bytes = 12 // timestamp 8, interval 2, capability 2
+
+const scan_networks_max = 32
+const scan_deadline_ms = 15000
