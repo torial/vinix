@@ -108,6 +108,8 @@ mut:
 	scan_channels   []int // channels the last scan request listed
 	scan_flags      u32
 	scan_aborts     int
+	scan_slots      int = 40 // the channel entries the firmware wants (its N_SCAN_CHANNELS)
+	delay_stretch   u64 = 1 // a sleep takes this many times longer than asked (a timer tick rounds up)
 	scan_latency_ms int = 4000 // how long a scan takes before anything is heard
 	scan_not_before u64
 	rx_plain        bool // scan frames arrive without the origin bit
@@ -237,7 +239,7 @@ fn fake_clock(cookie voidptr) u64 { return fc(cookie).time }
 
 fn fake_delay(cookie voidptr, us u32) {
 	mut c := fc(cookie)
-	c.time += u64(us) * 1000
+	c.time += u64(us) * 1000 * (if us >= 1000 { c.delay_stretch } else { u64(1) })
 }
 
 fn fake_barrier() {}
@@ -495,19 +497,33 @@ fn (mut c FakeCard) mpdu_payload(f AirFrame) []u8 {
 }
 
 // The scan request, checked the way the firmware would: it must have the size
-// the reference sends, ask for channels, and come after the queue, station and
+// the reference gives, ask for channels, and come after the queue, station and
 // DQA set-up. The channels it lists decide which of the frames on the air are
 // heard. Returns false for a request the card refuses.
+//
+// The sizes here are LITERALS from the reference headers, deliberately not the
+// driver's constants (OpenBSD if_iwmreg.h, Linux iwlwifi fw/api/scan.h):
+// iwm_scan_req_lmac = 764 bytes before data[]; iwm_scan_channel_cfg_lmac = 12
+// ({flags u32, channel_num u16, iter_count u16, iter_interval u32});
+// iwm_scan_probe_req_v1 = 528; data[] = one channel entry per slot the
+// firmware's N_SCAN_CHANNELS names, then the probe request. A model that read
+// the driver's constants would agree with a wrong layout.
 fn (mut c FakeCard) take_scan(body []u8) bool {
 	c.scan_requests << body.clone()
 	if !c.dqa_enabled || !c.aux_enabled || !c.aux_sta { return false }
-	if body.len != scan_req_fixed_bytes + 40 * scan_channel_cfg_bytes + scan_probe_req_bytes { return false }
+	slots := c.scan_slots
+	if body.len != 764 + slots * 12 + 528 { return false }
 	n := int(body[4])
-	if n == 0 || n > 40 { return false }
+	if n == 0 || n > slots { return false }
+	// The probe request template must be where the firmware looks for it: its
+	// MAC header segment is 26 bytes at offset 0, and the frame is a probe request.
+	tmpl := 764 + slots * 12
+	if body[tmpl] != 0 || body[tmpl + 1] != 0 || body[tmpl + 2] != 26 || body[tmpl + 3] != 0 { return false }
+	if body[tmpl + 16] != 0x40 { return false }
 	c.scan_flags = u32(body[12]) | u32(body[13]) << 8 | u32(body[14]) << 16 | u32(body[15]) << 24
 	c.scan_channels = []
 	for i in 0 .. n {
-		at := scan_req_fixed_bytes + i * scan_channel_cfg_bytes
+		at := 764 + i * 12
 		c.scan_channels << int(u16(body[at + 4]) | u16(body[at + 5]) << 8)
 	}
 	return true

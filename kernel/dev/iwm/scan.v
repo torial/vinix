@@ -16,9 +16,14 @@ fn put_half(buffer &u8, offset u32, value u16) { store_half(buffer, offset, valu
 
 // ---- Building the request ---------------------------------------------------------
 
-const scan_channel_slots = 40 // the request always reserves room for 40 channels
-const scan_request_bytes = scan_req_fixed_bytes + scan_channel_slots * scan_channel_cfg_bytes +
+// The request reserves one channel entry per channel the firmware can scan
+// (n.scan_capa); the probe request follows ALL of them, used or not.
+const scan_request_max_bytes = scan_req_fixed_bytes + scan_slots_max * scan_channel_cfg_bytes +
 	scan_probe_req_bytes
+
+fn scan_request_len(slots u32) u32 {
+	return u32(scan_req_fixed_bytes) + slots * scan_channel_cfg_bytes + scan_probe_req_bytes
+}
 
 fn (n &Nic) scan_rx_chain() u32 {
 	rx := n.rx_antennas()
@@ -40,6 +45,8 @@ fn (mut n Nic) scan_rate() u32 {
 		}
 	}
 	n.scan_last_antenna = pick
+	// The reference asks for "no CCK" on both bands (its call passes no_cck = 1), so
+	// both get the 6 Mb/s OFDM rate.
 	return rate_6m_plcp | ((u32(1) << pick) << rate_mcs_ant_pos)
 }
 
@@ -94,14 +101,15 @@ fn (n &Nic) fill_probe_request(base &u8) {
 	put_half(base, 14, 0)
 }
 
-// Build the LMAC scan request in `req`, which must hold scan_request_bytes.
+// Build the LMAC scan request in `req`, which must hold scan_request_len(slots)
+// bytes. `slots` is the number of channel entries the firmware wants (it can scan
+// at most that many channels); the probe request template follows all of them.
 // Returns how many channels it asks for.
-fn (mut n Nic) build_scan_request(req &u8) int {
-	unsafe { C.memset(req, 0, scan_request_bytes) }
-	cap := if n.scan_capa > scan_channel_slots { scan_channel_slots } else { int(n.scan_capa) }
+fn (mut n Nic) build_scan_request(req &u8, slots u32) int {
+	unsafe { C.memset(req, 0, scan_request_len(slots)) }
 	mut count := 0
 	for i in 0 .. nvm_channel_count {
-		if count >= cap { break }
+		if u32(count) >= slots { break }
 		if !n.channel_usable(i) { continue }
 		entry := u32(scan_req_fixed_bytes) + u32(count) * scan_channel_cfg_bytes
 		store_word(req, entry, scan_channel_partial)
@@ -142,9 +150,9 @@ fn (mut n Nic) build_scan_request(req &u8) int {
 	// channel_opt[0] and [1] (756, 760): extended beacon scan off, ratio 1.
 	put_half(req, 756 + 2, 1)
 	put_half(req, 760 + 2, 1)
-	// The probe request template follows all 40 channel slots, used or not.
+	// The probe request template follows every channel slot, used or not.
 	n.fill_probe_request(unsafe {
-		req + u32(scan_req_fixed_bytes) + u32(scan_channel_slots) * scan_channel_cfg_bytes
+		req + u32(scan_req_fixed_bytes) + u32(slots) * scan_channel_cfg_bytes
 	})
 	return count
 }
@@ -342,33 +350,41 @@ fn (mut n Nic) scan_offload_complete(payload &u8, plen u32) {
 pub fn (mut n Nic) run_scan() bool {
 	if n.stage != .configured { return n.fail(.response_malformed) }
 	if !n.chan_ok { return n.fail(.no_channel_list) }
-	mut req := [scan_request_bytes]u8{}
-	count := n.build_scan_request(&req[0])
+	// One channel entry per channel the firmware says it can scan; the probe
+	// request template sits after all of them, so a wrong count would put it
+	// where the firmware does not look.
+	slots := n.scan_capa
+	if slots == 0 || slots > scan_slots_max { return n.fail(.unsupported_firmware) }
+	mut req := [scan_request_max_bytes]u8{}
+	count := n.build_scan_request(&req[0], slots)
 	if count == 0 { return n.fail(.no_channel_list) }
 	unsafe { C.memset(voidptr(&n.scan), 0, sizeof(ScanState)) }
 	n.scan.active = true
 	n.scan.requested = u32(count)
-	if !n.send_cmd(cmd_scan_request, &req[0], scan_request_bytes) {
+	if !n.send_cmd(cmd_scan_request, &req[0], scan_request_len(slots)) {
 		n.scan.active = false
 		return false
 	}
 	n.scan.answer_status = n.resp_word()
 	n.scan.started_ns = n.hw.clock(n.hw.cookie)
-	mut waited := 0
-	for waited < scan_deadline_ms {
+	// The deadline is read from the clock, not counted in sleeps: a sleep of "1 ms"
+	// that rounds up to a scheduler tick must not stretch 15 s into minutes.
+	deadline := n.scan.started_ns + u64(scan_deadline_ms) * 1000000
+	for n.hw.clock(n.hw.cookie) < deadline {
 		_ = n.poll_rx()
 		if n.scan.iter_done || n.scan.offload_done { break }
 		if n.rd(csr_int) & (int_bit_hw_err | int_bit_sw_err) != 0 {
 			n.scan.active = false
+			n.scan.elapsed_ms = u32((n.hw.clock(n.hw.cookie) - n.scan.started_ns) / 1000000)
 			return n.fail(.hardware_error)
 		}
 		n.delay(1000)
-		waited++
 	}
 	if !(n.scan.iter_done || n.scan.offload_done) {
 		// Stop the scan so the card is left in a known state. Best effort.
 		n.scan.active = false
 		n.scan.aborted = true
+		n.scan.elapsed_ms = u32((n.hw.clock(n.hw.cookie) - n.scan.started_ns) / 1000000)
 		_ = n.send_cmd(cmd_scan_abort, unsafe { nil }, 0)
 		return n.fail(.scan_timeout)
 	}

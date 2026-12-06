@@ -363,7 +363,7 @@ What it does:
   still runs, so one run names every refused step. A step that gets no answer,
   or a card that flags an error, ends the sequence.
 - **Large commands**: a command that does not fit its 512-byte slot (the PHY DB
-  entries and the 1932-byte scan request) is built in one of four 4 KiB
+  entries and the 1772-byte scan request) is built in one of four 4 KiB
   buffers and described by the same single buffer pointer, as the reference
   does. The descriptor's length field is 12 bits.
 - **Scan**: one passive LMAC scan over every usable NVM channel (1-13, 36-165
@@ -400,12 +400,12 @@ disagrees with one of these is information, not necessarily a driver bug):
   reference sends them without waiting); the count of unanswered ones is in the log.
 - The 15-second deadline against a passive scan of about 39 channels (about
   4-5 s expected) is a guess about dwell behaviour.
-- The scan request layout (1932 bytes, `SCAN_REQUEST_CMD` with the version-7
+- The scan request layout (1772 bytes for this firmware: 764 fixed, 40 channel entries of 12, 528 of probe request; `SCAN_REQUEST_CMD` with the version-7
   fixed part) comes from the reference driver and this firmware's capability
   flags; a wrong layout would show as a refused scan request, with the status
   word in the log.
 
-Tests: `tests/iwm/m3_test.v` (33 tests; 80 across the suite): the configure order and every body,
+Tests: `tests/iwm/m3_test.v` (36 tests; 83 across the suite): the configure order and every body,
 PHY DB replay order regardless of arrival order, notifications that cannot be
 kept, a large command byte for byte (the model faults a buffer outside the DMA
 pool or a length that disagrees with the wide header), refused steps and the
@@ -418,6 +418,24 @@ and zero addresses, wrong frame types, an MPDU with no PHY info, a DS channel
 that disagrees with where it was heard, duplicates, a full table, 900 frames
 through a 256-buffer ring).
 
-`tests/iwm/mutants.v` runs 23 injected bugs against the suite (see the
+`tests/iwm/mutants.v` runs 26 injected bugs against the suite (see the
 header of that file for what counts as killed). Run it with
 `v run tests/iwm/mutants.v`.
+
+A review before the fourth run found a real defect in the first M3 draft: the
+scan request's channel entries were 16 bytes (the model, the test and the driver
+all derived the layout from the same constant, so all three agreed with the
+mistake). The reference headers (OpenBSD `if_iwmreg.h`, Linux `fw/api/scan.h`)
+give 12 bytes (`flags u32, channel_num u16, iter_count u16, iter_interval u32`),
+a 764-byte fixed part and a 528-byte probe request, with the probe request after
+one channel entry per slot the firmware's `N_SCAN_CHANNELS` names (40 for the
+real 7260 image, 52 at most). Fixed: the request is sized from the firmware's
+slot count (refused by name for 0 or more than 52), the card model now checks
+the length and the template's position against literals copied from the
+headers instead of the driver's constants, and a mutant that restores the
+16-byte entry is killed. Also fixed in the same pass: the scan deadline is read
+from the clock (counting 15000 one-millisecond sleeps would stretch to minutes
+if a sleep rounds up to a scheduler tick), and an MPDU's PHY info is spent on
+that frame alone. What this does not prove: that the firmware accepts the
+request. Only the fourth run can say, and the scan request's status word is in
+the log (`request answer`).

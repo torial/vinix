@@ -262,7 +262,10 @@ fn test_the_scan_request_has_the_layout_the_firmware_expects() {
 	assert rig.nic.run_scan()
 	assert rig.card.scan_requests.len == 1
 	req := rig.card.scan_requests[0]
-	assert req.len == 764 + 40 * 16 + 528
+	// Literals from the reference headers: 764-byte fixed part, 40 channel entries of 12 bytes
+	// (this firmware's N_SCAN_CHANNELS is 40), a 528-byte probe request.
+	assert req.len == 764 + 40 * 12 + 528
+	assert req.len == 1772
 	assert req[4] == 38 // channels
 	assert req[5] == 10 && req[6] == 110 && req[7] == 44 && req[8] == 90
 	flags := rig.card.scan_flags
@@ -278,14 +281,14 @@ fn test_the_scan_request_has_the_layout_the_firmware_expects() {
 	assert want.len == 38
 	assert rig.card.scan_channels == want
 	for i in 0 .. 38 {
-		at := 764 + i * 16
-		assert u32(req[at]) | u32(req[at + 1]) << 8 | u32(req[at + 2]) << 16 | u32(req[at + 3]) << 24 == scan_channel_partial
+		at := 764 + i * 12
+		assert u32(req[at]) | u32(req[at + 1]) << 8 | u32(req[at + 2]) << 16 | u32(req[at + 3]) << 24 == u32(1) << 28 // partial scan of this channel
 		assert req[at + 6] == 1
 	}
 	// The slots past the last channel are empty.
-	for i in 38 * 16 .. 40 * 16 { assert req[764 + i] == 0 }
-	// The probe-request template follows all 40 slots, and the station is the aux one.
-	tmpl := 764 + 40 * 16
+	for i in 38 * 12 .. 40 * 12 { assert req[764 + i] == 0 }
+	// The probe-request template follows all 40 slots (480 bytes), and the station is the aux one.
+	tmpl := 764 + 40 * 12
 	assert req[tmpl + 16] == 0x40 // probe request
 	assert req[32 + 8] == aux_sta_id && req[32 + 12 + 8] == aux_sta_id
 	assert rig.nic.scan.requested == 38
@@ -576,4 +579,45 @@ fn test_ranking_is_total_stable_and_never_repeats() {
 	}
 	// -40 first; the three -50s in table order; then -60, then -70.
 	assert seen == [5, 1, 2, 4, 0, 3]
+}
+
+// ---- the request follows the firmware's slot count ------------------------------------
+
+fn test_the_request_is_sized_by_the_firmwares_channel_count_and_the_template_follows_it() {
+	// A firmware that names 20 slots gets 20 channel entries, with the probe
+	// request right after them; sending 40 would put the template where it does
+	// not look. The model checks the length and the template's position from
+	// literals, so a driver that always reserved 40 would be refused.
+	mut rig := configured_rig()
+	rig.nic.scan_capa = 20
+	rig.card.scan_slots = 20
+	assert rig.nic.run_scan(), '${rig.nic.failure}'
+	req := rig.card.scan_requests[0]
+	assert req.len == 764 + 20 * 12 + 528
+	assert req[4] == 20 // capped at what the firmware can scan
+	assert rig.card.scan_channels.len == 20
+	assert req[764 + 20 * 12 + 16] == 0x40
+	clean(rig)
+}
+
+fn test_a_firmware_channel_count_the_driver_cannot_lay_out_is_refused_by_name() {
+	for bad in [u32(0), 53, 1000] {
+		mut rig := configured_rig()
+		rig.nic.scan_capa = bad
+		before := rig.card.commands.len
+		assert !rig.nic.run_scan()
+		assert rig.nic.failure == .unsupported_firmware, 'capa ${bad}'
+		assert rig.card.commands.len == before // nothing was sent
+	}
+}
+
+fn test_the_deadline_is_read_from_the_clock_not_counted_in_sleeps() {
+	// On the machine a "1 ms" sleep can take a whole scheduler tick. Counting
+	// 15000 of them would then hold start-up for far longer than 15 s.
+	mut rig := configured_rig()
+	rig.card.delay_stretch = 20 // every millisecond sleep really takes 20 ms
+	rig.card.no_scan_done = true
+	assert !rig.nic.run_scan()
+	assert rig.nic.failure == .scan_timeout
+	assert rig.nic.scan.elapsed_ms >= 15000 && rig.nic.scan.elapsed_ms < 15500, '${rig.nic.scan.elapsed_ms} ms'
 }

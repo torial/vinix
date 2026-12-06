@@ -343,8 +343,13 @@ fn nvm_channel_number(index int) u8 {
 // Scan: LMAC_SCAN request layout (SCAN_REQUEST_CMD_API_S_VER_1 with fixed part
 // VER_7), all little endian.
 const scan_probe_option_max = 20
+// Sizes from the reference headers (OpenBSD if_iwmreg.h, Linux iwlwifi fw/api/scan.h):
+// iwm_scan_req_lmac is 764 bytes before its data[], each iwm_scan_channel_cfg_lmac is 12,
+// iwm_scan_probe_req_v1 is 528, and the request holds one channel entry for every channel
+// the firmware says it can scan (the N_SCAN_CHANNELS TLV, at most 52) before the probe request.
 const scan_req_fixed_bytes = 764
-const scan_channel_cfg_bytes = 16
+const scan_slots_max = 52
+const scan_channel_cfg_bytes = 12 // {flags u32, channel_num u16, iter_count u16, iter_interval u32}
 const scan_probe_req_bytes = 528 // 4 segment descriptors (16 bytes) + 512 of frame
 const scan_probe_buf_bytes = 512
 const scan_flag_pass_all = u32(1) << 0

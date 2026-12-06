@@ -50,6 +50,9 @@ const mutants = [
 	Mutant{'PHY database sections are stored under the wrong group', 'phydb.v', 'group = load_half(payload, 4)', 'group = 0'},
 	Mutant{'a scan before configuration is allowed', 'scan.v', 'if n.stage != .configured { return n.fail(.response_malformed) }', ''},
 	Mutant{'the origin bit is required for scan frames', 'cmd.v', '	match code {\n		notif_rx_phy {', '	match code & u8(if qid & rx_origin_firmware != 0 { 0xff } else { 0 }) {\n		notif_rx_phy {'},
+	Mutant{'the scan request uses the wrong channel entry size', 'regs.v', 'const scan_channel_cfg_bytes = 12', 'const scan_channel_cfg_bytes = 16'},
+	Mutant{'the probe request is placed after a fixed 40 channel slots', 'scan.v', 'req + u32(scan_req_fixed_bytes) + u32(slots) * scan_channel_cfg_bytes', 'req + u32(scan_req_fixed_bytes) + u32(40) * scan_channel_cfg_bytes'},
+	Mutant{'the scan deadline is counted in sleeps, not read from the clock', 'scan.v', '	for n.hw.clock(n.hw.cookie) < deadline {', '	mut waited := 0\n	for waited < scan_deadline_ms && deadline > 0 {\n		waited++'},
 ]
 
 fn run_suite(root string, work string, mutate Mutant) (int, string) {
