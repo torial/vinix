@@ -201,6 +201,9 @@ pub mut:
 	snap_gp     u32
 	snap_reset  u32
 	snap_tx_sts u32
+	// The firmware's own account of a crash, read from its error table.
+	fw_err    [fw_err_words]u32
+	fw_err_ok bool
 }
 
 fn (n &Nic) rd(reg u32) u32 { return n.hw.read(n.hw.cookie, reg) }
@@ -236,7 +239,23 @@ fn (mut n Nic) snapshot() {
 fn (mut n Nic) fail(why Failure) bool {
 	n.failure = why
 	n.snapshot()
+	if why == .hardware_error && !n.fw_err_ok { n.capture_fw_error() }
 	return false
+}
+
+// Read the firmware's error table, if the alive notification told us where it
+// is. Best effort: if the card will not wake or the address is implausible
+// nothing is stored and fw_err_ok stays false, so the log says "not read"
+// instead of printing zeros that look like an empty table.
+fn (mut n Nic) capture_fw_error() {
+	if n.error_table == 0 || n.error_table & 3 != 0 { return }
+	if !n.nic_lock() { return }
+	n.wr(hbus_targ_mem_raddr, n.error_table)
+	for i in 0 .. fw_err_words {
+		n.fw_err[i] = n.rd(hbus_targ_mem_rdat)
+	}
+	n.nic_unlock()
+	n.fw_err_ok = true
 }
 
 // The card sleeps between accesses; ask it to stay awake before touching

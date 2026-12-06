@@ -439,3 +439,66 @@ if a sleep rounds up to a scheduler tick), and an MPDU's PHY info is spent on
 that frame alone. What this does not prove: that the firmware accepts the
 request. Only the fourth run can say, and the scan request's status word is in
 the log (`request answer`).
+
+## Fourth run on the Vaio (2026-12-05, `vinix-vaio-test4.iso`): the REGULAR image crashed during PHY database replay
+
+What the bootlog showed (photo, SVF15N190X, Intel 7260):
+- INIT image, MAC, calibration (15 PHY DB notifications) and the REGULAR image
+  alive with its command queue: all as in run 3.
+- `REGULAR configuration: 2 of 12 step(s) run, 1 refused or unanswered`, first
+  problem `step 2 (PHY database): card flagged a hardware or firmware error`.
+  `CSR_INT=82000001`: bit 25 is the firmware's software-error bit. 4 commands
+  were sent (TX antennas, then three PHY DB commands), one PHY DB command got no
+  answer in 100 ms. The scan never ran.
+- `PHY database from INIT: 1 configuration, 0 calibration, 0 PAPD group(s), 9
+  TX-power group(s); 5 notification(s) not kept (type 0, group 0, length 5)`:
+  all five rejections were for length. 1 + 9 + 5 = the 15 notifications the INIT
+  image sent, so the five dropped were the non-channel calibration and the PAPD
+  groups, i.e. the large ones.
+- NVM SW section: version 0a2a, radio config 33d0, **SKU 0005** (2.4 GHz on,
+  5 GHz off), 13 usable 2.4 GHz and 0 usable 5 GHz channels.
+
+Cause (the part that is established): the driver held at most 1024 bytes per
+PHY DB section. That number was a guess of mine; the card model's sections were
+4 to 24 bytes, so every test passed with it. The real sections are larger than
+1024 bytes, so five were dropped and the REGULAR image was then sent a
+zero-length non-channel calibration. Whether that zero-length section (or the
+missing PAPD groups) is what made the firmware raise its error is the most
+likely reading, not a proven one; the firmware's own error table was not read,
+so its error id is unknown.
+
+Changes for the next run:
+- `phy_db_entry_bytes` is 4084: the most a section can be, given a 4 KiB
+  receive buffer (8 bytes of frame header, 4 of section header) and the
+  4095-byte transmit buffer limit. The `PhyDb` (20 entries) is now about 82 KB
+  inside the global `Nic`.
+- A calibration or configuration missing at replay time is not sent as an empty
+  section; it is counted (`skipped_empty`) and the log says how many.
+- New log line `PHY database sizes`: the largest section the firmware claimed,
+  the last notification that could not be kept (type, claimed size, bytes in
+  the notification), and the number of sections missing at replay.
+- New log line `NVM channel flags mark N 5 GHz channel(s) valid, whatever the
+  SKU says`, to separate "the card is 2.4 GHz only" from "the SKU word is read
+  wrongly". The scan still honours the SKU, as the reference drivers do.
+- On a firmware error the driver reads the firmware's error table (address from
+  the alive notification, 24 words: valid, error id, diagnostics, last host
+  command header) and prints it. If the table cannot be read it says so; it
+  does not print zeros.
+
+Tests: the card model's default PHY database now has a 2600-byte calibration
+and PAPD sections of 1200-2400 bytes, on both sides of the old limit; three new
+tests (largest section kept and replayed byte for byte; an absent calibration is
+not replayed empty; the error table reaches the failure state, and is reported
+as not read when its address was never learned). Three new mutants, each
+killed: restoring the 1024-byte entry (the model then keeps 10 sections and
+drops 5, the same picture as the hardware log), replaying an empty section, and
+never reading the error table.
+
+Lesson: a limit chosen without a measurement needs a model whose data
+straddles it. The mutation runner proved the tests could see the *defences*;
+it could not see a guess the model and the driver shared. The hardware run
+supplied the missing measurement.
+
+The "Nothing here has run on silicon" claims in the M3 section above are
+superseded: the REGULAR image's first two configuration steps ran in run 4.
+Steps 3-12 and the scan are still unconfirmed.

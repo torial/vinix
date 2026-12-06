@@ -23,6 +23,12 @@ fn (mut n Nic) phy_db_entry(kind u16, group u16) ?&PhyEntry {
 	}
 }
 
+fn (mut d PhyDb) note_bad(kind u16, size u16, plen u32) {
+	d.last_bad_kind = kind
+	d.last_bad_size = size
+	d.last_bad_plen = plen
+}
+
 // Keep one notification's section. The payload is {type u16, length u16,
 // data[length]}; for the two per-channel-group kinds the group number is the
 // first u16 of the data. A section that cannot be kept is counted by reason,
@@ -34,24 +40,29 @@ fn (mut n Nic) phy_db_store(payload &u8, plen u32) {
 	}
 	kind := load_half(payload, 0)
 	size := load_half(payload, 2)
+	if u32(size) > n.phy_db.largest_seen { n.phy_db.largest_seen = u32(size) }
 	if u32(size) + 4 > plen || size > phy_db_entry_bytes {
 		n.phy_db.rejected_length++
+		n.phy_db.note_bad(kind, size, plen)
 		return
 	}
 	mut group := u16(0)
 	if kind == phy_db_calib_papd || kind == phy_db_calib_txp {
 		if size < 2 {
 			n.phy_db.rejected_length++
+			n.phy_db.note_bad(kind, size, plen)
 			return
 		}
 		group = load_half(payload, 4)
 	}
 	if kind == 0 || kind >= phy_db_max_type || kind == 3 {
 		n.phy_db.rejected_type++
+		n.phy_db.note_bad(kind, size, plen)
 		return
 	}
 	mut entry := n.phy_db_entry(kind, group) or {
 		n.phy_db.rejected_group++
+		n.phy_db.note_bad(kind, size, plen)
 		return
 	}
 	entry.size = size
@@ -85,12 +96,23 @@ fn (mut n Nic) send_phy_db_entry(kind u16, entry &PhyEntry) bool {
 
 // Give the REGULAR image its database, in the reference's order: the
 // configuration, the calibration that is not per channel, every PAPD group, then
-// every transmit-power group. Empty groups are skipped, as the reference does;
-// the configuration and the non-channel calibration are sent even when empty,
-// which is also what the reference does.
+// every transmit-power group. Empty groups are skipped, as the reference does.
+// The configuration and the non-channel calibration are the reference's
+// unconditional sends, but the reference always has them; this driver may not
+// (INIT gave none), and replaying a zero-length calibration is what hardware run 4
+// answered with a firmware error. So a missing one is not sent, and is counted in
+// skipped_empty so the log says the database was short.
 fn (mut n Nic) send_phy_db() bool {
-	if !n.send_phy_db_entry(phy_db_cfg, &n.phy_db.cfg) { return false }
-	if !n.send_phy_db_entry(phy_db_calib_nch, &n.phy_db.nch) { return false }
+	if n.phy_db.cfg.size == 0 {
+		n.phy_db.skipped_empty++
+	} else if !n.send_phy_db_entry(phy_db_cfg, &n.phy_db.cfg) {
+		return false
+	}
+	if n.phy_db.nch.size == 0 {
+		n.phy_db.skipped_empty++
+	} else if !n.send_phy_db_entry(phy_db_calib_nch, &n.phy_db.nch) {
+		return false
+	}
 	for g in 0 .. phy_db_papd_groups {
 		if n.phy_db.papd[g].size == 0 { continue }
 		if !n.send_phy_db_entry(phy_db_calib_papd, &n.phy_db.papd[g]) { return false }

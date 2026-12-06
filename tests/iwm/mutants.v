@@ -52,7 +52,10 @@ const mutants = [
 	Mutant{'the origin bit is required for scan frames', 'cmd.v', '	match code {\n		notif_rx_phy {', '	match code & u8(if qid & rx_origin_firmware != 0 { 0xff } else { 0 }) {\n		notif_rx_phy {'},
 	Mutant{'the scan request uses the wrong channel entry size', 'regs.v', 'const scan_channel_cfg_bytes = 12', 'const scan_channel_cfg_bytes = 16'},
 	Mutant{'the probe request is placed after a fixed 40 channel slots', 'scan.v', 'req + u32(scan_req_fixed_bytes) + u32(slots) * scan_channel_cfg_bytes', 'req + u32(scan_req_fixed_bytes) + u32(40) * scan_channel_cfg_bytes'},
-	Mutant{'the scan deadline is counted in sleeps, not read from the clock', 'scan.v', '	for n.hw.clock(n.hw.cookie) < deadline {', '	mut waited := 0\n	for waited < scan_deadline_ms && deadline > 0 {\n		waited++'},
+	Mutant{'a PHY database entry holds only 1024 bytes (the hardware run 4 defect)', 'regs.v', 'const phy_db_entry_bytes = 4084', 'const phy_db_entry_bytes = 1024'},
+	Mutant{'a missing calibration is replayed as an empty section', 'phydb.v', 'if n.phy_db.nch.size == 0 {\n		n.phy_db.skipped_empty++\n	} else if', 'if false {\n		n.phy_db.skipped_empty++\n	} else if'},
+	Mutant{'the firmware error table is never read', 'nic.v', 'if why == .hardware_error && !n.fw_err_ok { n.capture_fw_error() }', ''},
+	Mutant{'the scan deadline is counted in sleeps, not read from the clock','scan.v', '	for n.hw.clock(n.hw.cookie) < deadline {', '	mut waited := 0\n	for waited < scan_deadline_ms && deadline > 0 {\n		waited++'},
 ]
 
 fn run_suite(root string, work string, mutate Mutant) (int, string) {

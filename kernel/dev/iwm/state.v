@@ -23,6 +23,13 @@ pub mut:
 	rejected_type   u32 // a type the reference does not know
 	rejected_group  u32 // a channel group beyond the table
 	rejected_length u32 // a length longer than the notification, or than an entry holds
+	// What was seen, so the log shows the sizes the firmware really sends instead
+	// of a guess about them.
+	largest_seen    u32 // the biggest section length claimed by any notification
+	last_bad_kind   u16 // the most recent notification that could not be kept
+	last_bad_size   u16 // its claimed section length
+	last_bad_plen   u32 // and the bytes the notification actually held
+	skipped_empty   u32 // configuration or calibration missing at replay, so not sent
 }
 
 // One access point heard during a scan. Same shape as ath10k's, which is what

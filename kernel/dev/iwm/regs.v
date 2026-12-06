@@ -306,6 +306,11 @@ const phy_band_24 = u8(1)
 const phy_context_cmd_bytes = 36
 const device_power_save_enable = u16(1)
 
+// The firmware's error log (iwl_error_event_table): valid, error id, then
+// diagnostic words; word 23 is the header of the last host command it saw. Read
+// from the table address the alive notification gave, after a firmware error.
+const fw_err_words = 24
+
 // PHY database: what the INIT image computes and the REGULAR image wants back.
 const phy_db_cfg = u16(1)
 const phy_db_calib_nch = u16(2)
@@ -314,7 +319,13 @@ const phy_db_calib_txp = u16(5)
 const phy_db_max_type = u16(6)
 const phy_db_papd_groups = 9
 const phy_db_txp_groups = 9
-const phy_db_entry_bytes = 1024
+// The most one section can be: a notification must fit one 4 KiB receive buffer
+// (8 bytes of frame header, 4 of section header), and the command that sends it
+// back must fit a 4095-byte transmit buffer (4 bytes of command header, 4 of
+// section header). Hardware run 4 showed the old 1024-byte guess was wrong: the
+// INIT image's calibration sections are larger, five were dropped, and an empty
+// one was replayed to the REGULAR image, which then raised a firmware error.
+const phy_db_entry_bytes = 4084
 
 // NVM: the SW section carries the SKU (which bands are enabled) and per-channel
 // flags; word offsets from OpenBSD's IWM_NVM_* for the 7000 family.

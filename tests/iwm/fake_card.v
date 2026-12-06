@@ -687,10 +687,15 @@ fn default_phy_db() [][]u8 {
 		return p
 	}
 	set << entry(phy_db_cfg, [u8(0xc1), 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8])
-	set << entry(phy_db_calib_nch, [u8(0xd1), 0xd2, 0xd3, 0xd4])
+	// Hardware run 4 showed the real calibration sections are well over a
+	// kilobyte; a model with 4-byte ones let a 1024-byte limit in the driver pass
+	// every test. These sizes are chosen to sit on both sides of the old limit.
+	mut nch := []u8{}
+	for i in 0 .. 2600 { nch << u8(0xd1 + i * 3) }
+	set << entry(phy_db_calib_nch, nch)
 	for g in 0 .. 4 {
 		mut data := [u8(g), 0]
-		for i in 0 .. 10 { data << u8(0x40 + g * 16 + i) }
+		for i in 0 .. 1200 + g * 400 { data << u8(0x40 + g * 16 + i) }
 		set << entry(phy_db_calib_papd, data)
 	}
 	for g in 0 .. 9 {

@@ -124,18 +124,23 @@ fn test_phy_database_notifications_that_cannot_be_kept_are_counted_by_reason() {
 	set << [u8(3), 0, 2, 0, 1, 1]
 	set << [u8(4), 0, 4, 0, 12, 0, 1, 1]
 	set << [u8(1), 0, 200, 0, 1, 2]
-	mut huge := []u8{len: 4 + 1100}
-	huge[0] = 1
-	huge[2] = u8(1100 & 0xff)
-	huge[3] = u8(1100 >> 8)
-	set << huge
 	rig.card.phy_db_set = set
 	fw := cmd_firmware(true)
 	assert rig.nic.boot(&fw, .init)
 	assert rig.nic.run_init_commands()
+	// One section longer than an entry holds. No 4 KiB receive buffer can carry
+	// it, so it is handed to the store directly, with a notification length that
+	// would not stop it.
+	mut huge := []u8{len: 4 + phy_db_entry_bytes + 1 + 8}
+	huge[0] = 1
+	huge[2] = u8((phy_db_entry_bytes + 1) & 0xff)
+	huge[3] = u8((phy_db_entry_bytes + 1) >> 8)
+	rig.nic.phy_db_store(huge.data, u32(huge.len))
 	assert rig.nic.phy_db.rejected_type == 2
 	assert rig.nic.phy_db.rejected_group == 1
 	assert rig.nic.phy_db.rejected_length == 2
+	assert rig.nic.phy_db.last_bad_size == phy_db_entry_bytes + 1
+	assert rig.nic.phy_db.largest_seen == phy_db_entry_bytes + 1 // claims count even when refused
 	// What was good is still there, and the bad entries did not displace it.
 	_, _, papd, txp := rig.nic.phy_db_counts()
 	assert papd == 4 && txp == 9
@@ -164,6 +169,93 @@ fn test_a_command_too_big_for_its_slot_goes_through_a_large_buffer_intact() {
 	assert first == big // 1004 bytes, byte for byte, plus a 4-byte header: 1008 > 512
 	assert rig.nic.large_cur >= 1
 	clean(rig) // the model faults a buffer outside the pool or a length that disagrees
+}
+
+// Hardware run 4: the INIT image's calibration sections were larger than the
+// driver's guessed entry size, five were dropped, an empty calibration was replayed
+// and the REGULAR image raised a firmware error. The largest section a 4 KiB
+// receive buffer can hold must be kept and sent back byte for byte.
+fn test_the_largest_section_a_receive_buffer_can_carry_is_kept_and_replayed_intact() {
+	mut rig := new_rig()
+	mut set := default_phy_db()
+	mut big := []u8{len: 4 + phy_db_entry_bytes}
+	big[0] = u8(phy_db_calib_nch)
+	big[2] = u8(phy_db_entry_bytes & 0xff)
+	big[3] = u8(phy_db_entry_bytes >> 8)
+	for i in 0 .. phy_db_entry_bytes { big[4 + i] = u8(i * 13 + 5) }
+	set[1] = big
+	rig.card.phy_db_set = set
+	fw := cmd_firmware(true)
+	assert rig.nic.boot(&fw, .init)
+	assert rig.nic.run_init_commands()
+	assert rig.nic.phy_db.rejected_length == 0 && rig.nic.phy_db.rejected_type == 0
+	assert rig.nic.phy_db.nch.size == phy_db_entry_bytes
+	assert rig.nic.phy_db.largest_seen == phy_db_entry_bytes
+	rig.nic.stop_device()
+	assert rig.nic.boot(&fw, .regular)
+	assert rig.nic.post_alive()
+	before := rig.card.commands.len
+	assert rig.nic.configure_regular()
+	mut sent := [][]u8{}
+	for i in before .. rig.card.commands.len {
+		if rig.card.commands[i] == cmd_phy_db { sent << rig.card.bodies[i] }
+	}
+	assert sent.len == 15
+	for i in 0 .. 15 { assert sent[i] == set[i], 'entry ${i}' }
+	clean(rig)
+}
+
+// The attacker for "an empty section is replayed": INIT gave no non-channel
+// calibration at all. The REGULAR image must not be handed a zero-length one.
+fn test_a_calibration_the_init_image_never_gave_is_not_replayed_empty() {
+	mut rig := new_rig()
+	mut set := default_phy_db()
+	set.delete(1) // no non-channel calibration
+	rig.card.phy_db_set = set
+	fw := cmd_firmware(true)
+	assert rig.nic.boot(&fw, .init)
+	assert rig.nic.run_init_commands()
+	rig.nic.stop_device()
+	assert rig.nic.boot(&fw, .regular)
+	assert rig.nic.post_alive()
+	before := rig.card.commands.len
+	assert rig.nic.configure_regular()
+	mut kinds := []u16{}
+	for i in before .. rig.card.commands.len {
+		if rig.card.commands[i] == cmd_phy_db {
+			kinds << u16(rig.card.bodies[i][0]) | u16(rig.card.bodies[i][1]) << 8
+			assert rig.card.bodies[i].len > 4, 'a zero-length section was sent'
+		}
+	}
+	assert phy_db_calib_nch !in kinds
+	assert kinds.len == 14
+	assert rig.nic.phy_db.skipped_empty == 1
+	clean(rig)
+}
+
+// What the card says about its own crash must reach the log, and a table whose
+// address was never learned must say "not read", not print zeros.
+fn test_a_firmware_error_during_configuration_carries_the_firmware_error_table() {
+	mut rig := regular_rig()
+	table := rig.nic.error_table
+	assert table != 0
+	for i in 0 .. fw_err_words {
+		rig.card.sram_writes[table + u32(i) * 4] = u32(0xe0000000) + u32(i)
+	}
+	rig.card.no_responses = true
+	rig.card.regs[csr_int / 4] |= int_bit_sw_err
+	assert !rig.nic.configure_regular()
+	assert rig.nic.failure == .hardware_error
+	assert rig.nic.fw_err_ok
+	for i in 0 .. fw_err_words { assert rig.nic.fw_err[i] == u32(0xe0000000) + u32(i), 'word ${i}' }
+
+	// Before alive the table's address is unknown: nothing is read.
+	mut early := new_rig()
+	early.card.raise_sw_error = true
+	fw := cmd_firmware(true)
+	assert !early.nic.boot(&fw, .init)
+	assert early.nic.failure == .hardware_error
+	assert !early.nic.fw_err_ok
 }
 
 // ---- configuration failures -------------------------------------------------------

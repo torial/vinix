@@ -139,6 +139,23 @@ fn report_failure(phase &char, nic &Nic) {
 		u64(nic.last_cmd_code), u64(nic.commands_sent), u64(nic.stray_responses),
 		u64(nic.error_notifs), u64(nic.last_error_type), u64(nic.nvm_status),
 		u64(nic.sched_base), u64(nic.sched_base_reg), u64(nic.cmd_queue))
+	if nic.failure == .hardware_error {
+		if nic.fw_err_ok {
+			e := nic.fw_err
+			C.kprintf(c'iwm: firmware error table at %08llx: valid %08llx, error id %08llx, last host command header %08llx\n',
+				u64(nic.error_table), u64(e[0]), u64(e[1]), u64(e[23]))
+			C.kprintf(c'iwm:   words 2-9   %08llx %08llx %08llx %08llx %08llx %08llx %08llx %08llx\n',
+				u64(e[2]), u64(e[3]), u64(e[4]), u64(e[5]), u64(e[6]), u64(e[7]), u64(e[8]), u64(e[9]))
+			C.kprintf(c'iwm:   words 10-17 %08llx %08llx %08llx %08llx %08llx %08llx %08llx %08llx\n',
+				u64(e[10]), u64(e[11]), u64(e[12]), u64(e[13]), u64(e[14]), u64(e[15]), u64(e[16]),
+				u64(e[17]))
+			C.kprintf(c'iwm:   words 18-22 %08llx %08llx %08llx %08llx %08llx\n', u64(e[18]),
+				u64(e[19]), u64(e[20]), u64(e[21]), u64(e[22]))
+		} else {
+			C.kprintf(c'iwm: firmware error table NOT READ (address %08llx unknown or the card would not wake)\n',
+				u64(nic.error_table))
+		}
+	}
 }
 
 // INIT image: boot it, set up the command queue, read the MAC address, run the
@@ -214,7 +231,17 @@ fn report_config(nic &Nic) {
 		u64(nic.phy_db.rejected_type + nic.phy_db.rejected_group + nic.phy_db.rejected_length),
 		u64(nic.phy_db.rejected_type), u64(nic.phy_db.rejected_group),
 		u64(nic.phy_db.rejected_length))
+	C.kprintf(c'iwm: PHY database sizes: largest section claimed %llu bytes (an entry holds %llu); last one not kept was type %llu, %llu bytes claimed in a %llu-byte notification; %llu section(s) missing at replay and not sent\n',
+		u64(nic.phy_db.largest_seen), u64(phy_db_entry_bytes), u64(nic.phy_db.last_bad_kind),
+		u64(nic.phy_db.last_bad_size), u64(nic.phy_db.last_bad_plen),
+		u64(nic.phy_db.skipped_empty))
 	if nic.chan_ok {
+		mut valid5 := 0
+		for i in nvm_num_2ghz_channels .. nvm_channel_count {
+			if nic.chan_flags[i] & nvm_channel_valid != 0 { valid5++ }
+		}
+		C.kprintf(c'iwm: NVM channel flags mark %llu 5 GHz channel(s) valid, whatever the SKU says\n',
+			u64(valid5))
 		low, high := nic.usable_channels()
 		C.kprintf(c'iwm: NVM SW section: version %04llx, radio config %04llx, SKU %04llx (2.4 GHz %s, 5 GHz %s); %llu usable 2.4 GHz and %llu usable 5 GHz channel(s)\n',
 			u64(nic.nvm_version), u64(nic.nvm_radio_cfg), u64(nic.nvm_sku),
