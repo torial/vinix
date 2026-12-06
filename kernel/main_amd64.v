@@ -71,6 +71,7 @@ fn poll_network() {
 	e1000.poll()
 	rtl8169.poll()
 	ath10k.poll()
+	iwm.poll()
 	inet.poll()
 }
 

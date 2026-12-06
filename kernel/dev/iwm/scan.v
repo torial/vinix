@@ -343,12 +343,30 @@ fn (mut n Nic) scan_offload_complete(payload &u8, plen u32) {
 
 // ---- Running it -------------------------------------------------------------------
 
-// Run one passive scan over every usable channel and wait for it to finish.
-// Returns false (with the failure set) if there was no channel list, the
-// request was refused, or the firmware never said it was done; whatever was
-// heard before that is still in n.scan.
-pub fn (mut n Nic) run_scan() bool {
-	if n.stage != .configured { return n.fail(.response_malformed) }
+// A scan is three steps so that it can run without blocking anyone:
+//   start_scan  sends the request (it waits for the card's answer, so it needs a
+//               context that may sleep: a system call, not the scheduler);
+//   poll_scan   one non-blocking look at the receive ring, with no command and no
+//               sleep, so the scheduler's device poll can call it;
+//   settle_scan sends the abort a timed-out scan needs, back in a context that
+//               may sleep, and turns a flagged scan into a failure.
+// run_scan is all three in a loop, for the boot-time scan.
+
+// How long to keep reading after the completion notification: frames that came
+// with it can still be behind it in the ring.
+const scan_settle_ms = 100
+
+// Begin one passive scan over every usable channel. Returns false (with the
+// failure set) if the card cannot scan now, there was no channel list, or the
+// request was refused. A later scan may follow an earlier one: the stage may be
+// configured or scanned.
+pub fn (mut n Nic) start_scan() bool {
+	if n.stage != .configured && n.stage != .scanned { return n.fail(.response_malformed) }
+	if n.scan.active { return n.fail(.response_malformed) }
+	// A card that raised an error or stopped answering stays that way until it is
+	// restarted; anything else (a timed-out scan, say) is per scan.
+	if n.failure.path_broken() { return false }
+	n.failure = .none
 	if !n.chan_ok { return n.fail(.no_channel_list) }
 	// One channel entry per channel the firmware says it can scan; the probe
 	// request template sits after all of them, so a wrong count would put it
@@ -369,32 +387,76 @@ pub fn (mut n Nic) run_scan() bool {
 	n.scan.started_ns = n.hw.clock(n.hw.cookie)
 	// The deadline is read from the clock, not counted in sleeps: a sleep of "1 ms"
 	// that rounds up to a scheduler tick must not stretch 15 s into minutes.
-	deadline := n.scan.started_ns + u64(scan_deadline_ms) * 1000000
-	for n.hw.clock(n.hw.cookie) < deadline {
-		_ = n.poll_rx()
-		if n.scan.iter_done || n.scan.offload_done { break }
-		if n.rd(csr_int) & (int_bit_hw_err | int_bit_sw_err) != 0 {
+	n.scan.deadline_ns = n.scan.started_ns + u64(scan_deadline_ms) * 1000000
+	return true
+}
+
+// One non-blocking step of a running scan: read what the card sent, notice
+// completion, the deadline, and a card error. It sends no command and never
+// sleeps, because the scheduler's device poll calls it. What needs a command (the
+// abort after a timeout) or sets a failure is left for settle_scan. Does nothing
+// when no scan runs. Returns whether to keep polling: false once the scan is over
+// or flagged for settle_scan.
+pub fn (mut n Nic) poll_scan() bool {
+	if !n.scan.active { return false }
+	now := n.hw.clock(n.hw.cookie)
+	_ = n.poll_rx()
+	if n.scan.expired || n.scan.hw_error { return false } // nothing left to read; settle_scan finishes it
+	if n.scan.settle_until != 0 {
+		if now >= n.scan.settle_until {
+			n.scan.elapsed_ms = u32((now - n.scan.started_ns) / 1000000)
 			n.scan.active = false
-			n.scan.elapsed_ms = u32((n.hw.clock(n.hw.cookie) - n.scan.started_ns) / 1000000)
-			return n.fail(.hardware_error)
+			n.stage = .scanned
+			return false
 		}
-		n.delay(1000)
+		return true
 	}
-	if !(n.scan.iter_done || n.scan.offload_done) {
+	if n.scan.iter_done || n.scan.offload_done {
+		n.scan.settle_until = now + u64(scan_settle_ms) * 1000000
+		return true
+	}
+	if n.rd(csr_int) & (int_bit_hw_err | int_bit_sw_err) != 0 {
+		n.scan.hw_error = true
+		return false
+	}
+	if now >= n.scan.deadline_ns {
+		n.scan.expired = true
+		return false
+	}
+	return true
+}
+
+// Finish a scan that poll_scan flagged: tell the card to stop one that ran past
+// its deadline, and record the failure. May sleep. Returns false if the scan
+// failed; true if there was nothing to settle.
+pub fn (mut n Nic) settle_scan() bool {
+	if !n.scan.active { return true }
+	now := n.hw.clock(n.hw.cookie)
+	if n.scan.hw_error {
+		n.scan.active = false
+		n.scan.elapsed_ms = u32((now - n.scan.started_ns) / 1000000)
+		return n.fail(.hardware_error)
+	}
+	if n.scan.expired {
 		// Stop the scan so the card is left in a known state. Best effort.
 		n.scan.active = false
 		n.scan.aborted = true
-		n.scan.elapsed_ms = u32((n.hw.clock(n.hw.cookie) - n.scan.started_ns) / 1000000)
+		n.scan.elapsed_ms = u32((now - n.scan.started_ns) / 1000000)
 		_ = n.send_cmd(cmd_scan_abort, unsafe { nil }, 0)
 		return n.fail(.scan_timeout)
 	}
-	// Frames that came with or just before the completion are already handled
-	// (they precede it in the ring); read on a little in case of reordering.
-	n.drain_rx(100)
-	n.scan.elapsed_ms = u32((n.hw.clock(n.hw.cookie) - n.scan.started_ns) / 1000000)
-	n.scan.active = false
-	n.stage = .scanned
 	return true
+}
+
+// Run one passive scan and wait for it to finish. Returns false (with the failure
+// set) if there was no channel list, the request was refused, or the firmware
+// never said it was done; whatever was heard before that is still in n.scan.
+pub fn (mut n Nic) run_scan() bool {
+	if !n.start_scan() { return false }
+	for n.poll_scan() {
+		n.delay(1000)
+	}
+	return n.settle_scan() && n.stage == .scanned
 }
 
 // The index (into n.scan.networks) of the network with the given rank by signal

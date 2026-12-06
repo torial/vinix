@@ -547,3 +547,58 @@ that no other access point exists on channels 2-13 (nothing else was reported
 by either scanner, which fits a quiet neighbourhood). A per-channel frame
 count is still the cheap way to make "the firmware listened on all 13" visible
 in the log; it is not needed to call the scan working.
+
+## `/dev/wlan0` for the Intel 7260 (2026-12-06): list networks in Settings, 2.4 GHz only
+
+Scope agreed with the owner: only what has been confirmed on silicon, which is a
+2.4 GHz passive scan. Not in this step: joining a network (the join ioctl answers
+`-95`, not supported, and the desktop shows no join button for this adapter),
+5 GHz (the card cannot), the IP interface.
+
+What it does:
+- The driver registers `/dev/wlan0` at probe, before the card is started, so a
+  card that fails to start (or has no microcode) still answers with its state.
+- The card is **left running** after the boot-time scan (INIT image, REGULAR
+  image, configuration, scan: the sequence confirmed in run 5), instead of being
+  put to sleep. The firmware image stays loaded for as long as the card runs.
+- Ioctls of the shared ABI: `0x5700` status (state, error, chip `0x7260` at
+  offset 8, MAC, radio, scanning flag, network count, scan error), `0x5706`
+  start a scan, `0x5707` list networks (strongest first), `0x5705`/`0x5702`/
+  `0x5704` radio on, start and off (off stops the firmware; on repeats the cold
+  start), `0x5703` join (refused by name).
+- The scan is **asynchronous**: the ioctl only sends the request; the
+  scheduler's device poll (`iwm.poll()` in `poll_network`) reads the receive
+  ring and ends the scan. Settings calls the scan from its UI thread, so a
+  blocking scan would freeze it. `poll()` sends no command and never sleeps or
+  wakes a thread; a scan that passed its 15 s deadline is flagged there and
+  aborted by the next ioctl (`settle_scan`). Scan frames that arrive while no
+  scan runs are counted (`scan_idle_frames`) and kept out of the table and out of
+  the next scan's completion flags.
+- Locking: the ioctls serialise on a sleeping mutex and mark the card claimed
+  (a flag under a spinlock) for their whole duration; the poll takes the
+  spinlock only to read the ring and skips the card while it is claimed. The
+  spinlock is never held across a sleep.
+- Packing is written to the desktop's own validator
+  (`desktop/wifi_client.v`): it discards a whole answer for one bad field, so an
+  entry with channel 0 or above 233 is left out, a signal above 0 or below -127
+  dBm is clamped, an SSID length is capped at 32, and the header count is the
+  number of entries written.
+- Desktop: the adapter is named from chip `0x7260` ("Intel Wireless-N 7260
+  (2.4 GHz)"), `can_join()` is false for it, no password prompt appears.
+
+Tests: `tests/iwm/wlan_test.v` (packing against an oracle that is a literal copy
+of the desktop validator, with the attacker entries planted in the table, states,
+a full table, a scan in progress) and the start/poll/settle tests in
+`m3_test.v` (a poll that sends nothing and does not sleep, a card error found by
+the poll and failed by settling, stragglers between scans, a second scan after a
+timed-out one, no scan started over a running one); 18 new mutants in
+`mutants.v`; a desktop test for the adapter. The device node, the poll hook and
+the locking are glue and have **only been compiled and booted in QEMU, which has
+no 7260**: they are first exercised on the Vaio.
+
+Not confirmed on silicon (what the next hardware run should show): a second
+scan on the running REGULAR image; the firmware staying healthy while idle for
+minutes (the poll drains the ring); the radio-off and radio-on cycle; how long a
+cold start takes (the log now says `card up in N ms`); and the Settings pane
+itself (the test ISO is built on a release whose Settings does not know the
+adapter, so it will show the old adapter name until the desktop is rebuilt).

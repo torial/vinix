@@ -183,6 +183,7 @@ pub mut:
 	lenient_misses u32
 	cfg            ConfigReport
 	scan           ScanState
+	scan_idle_frames u32 // scan notifications that arrived while no scan ran
 	scan_capa      u32 // how many channels the firmware can scan in one request
 	scan_last_antenna u32
 

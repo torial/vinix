@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: ISC
+// The /dev/wlan0 ABI the desktop's Settings reads: a 256-byte status, and a
+// 1552-byte network list (16-byte header, then 32 entries of 48 bytes). It is
+// shared with the Broadcom and ath10k drivers, so the layout is theirs, not this
+// driver's. These functions only fill buffers from a Nic; the device node and the
+// ioctl plumbing are in platform_amd64.v, which holds no logic of its own.
+//
+// The desktop's parser (desktop/wifi_client.v, parse_wifi_status and
+// parse_wifi_networks) throws away the WHOLE answer if any one field is out of
+// range, so a single odd entry would hide every network. Nothing is packed that
+// the desktop would reject: such an entry is left out, and a value that can only
+// be slightly out of range is clamped.
+module iwm
+
+pub const wlan_status_bytes = 256
+pub const wlan_networks_bytes = 1552
+pub const wlan_network_entries = 32
+pub const wlan_chip_id = u32(0x7260) // status offset 8; the desktop names the adapter from it
+
+// Driver states, as the desktop and wifi-ctl know them from the Broadcom chip.
+pub const wlan_state_chip = u32(1) // no firmware: there is nothing to run
+pub const wlan_state_booting = u32(2)
+pub const wlan_state_ready = u32(3)
+pub const wlan_state_fault = u32(6)
+
+// What the glue knows that the Nic does not.
+pub struct WlanView {
+pub:
+	firmware_missing bool // the microcode image was not found or not usable
+	radio            bool // the radio is switched on (the card is up)
+}
+
+// A failure that says the scan went wrong, not the card: the card is still up and
+// the next scan may work. Everything else (a start-up step, a firmware error, a
+// command that got no answer) leaves the card unusable until it is restarted.
+fn (f Failure) belongs_to_one_scan() bool {
+	return f == .scan_timeout || f == .no_channel_list || f == .unsupported_firmware
+}
+
+pub fn (n &Nic) wlan_state(v WlanView) u32 {
+	if v.firmware_missing { return wlan_state_chip }
+	if n.failure != .none && !n.failure.belongs_to_one_scan() { return wlan_state_fault }
+	if !v.radio { return wlan_state_ready } // initialised, radio switched off
+	if n.stage != .configured && n.stage != .scanned { return wlan_state_booting }
+	return wlan_state_ready
+}
+
+// The status's error word: 0, or a negative errno-style number.
+fn (n &Nic) wlan_error(v WlanView) i32 {
+	if v.firmware_missing { return -2 }
+	if n.failure == .none { return 0 }
+	if n.failure == .scan_timeout { return -110 }
+	return -5
+}
+
+// The status's scan error: what the last scan ended with.
+fn (n &Nic) wlan_scan_error() i32 {
+	if n.failure == .none { return 0 }
+	if n.failure == .scan_timeout { return -110 }
+	return -5
+}
+
+fn wlan_clear(data &u8, bytes u32) {
+	unsafe { C.memset(voidptr(data), 0, bytes) }
+}
+
+// Fill the 256-byte status. Offsets are the shared ABI's; the ones the desktop
+// reads are 0 (state), 4 (error), 8 (chip), 160 (radio), 164 (scanning), 168 (how
+// many networks), 172 (scan error), and 176/200 only for the Qualcomm card. The
+// counters from 184 are this driver's own, for whoever reads them.
+pub fn (n &Nic) pack_wlan_status(v WlanView, data &u8) {
+	wlan_clear(data, wlan_status_bytes)
+	store_word(data, 0, n.wlan_state(v))
+	store_word(data, 4, u32(n.wlan_error(v)))
+	store_word(data, 8, wlan_chip_id)
+	store_word(data, 12, u32(n.stage))
+	for i in 0 .. 6 { unsafe { data[32 + u32(i)] = n.mac[i] } }
+	store_word(data, 160, if v.radio { u32(1) } else { u32(0) })
+	store_word(data, 164, if n.scan.active { u32(1) } else { u32(0) })
+	store_word(data, 168, n.wlan_listed())
+	store_word(data, 172, u32(n.wlan_scan_error()))
+	store_word(data, 176, 0) // no station: nothing is joined
+	store_word(data, 180, 0) // no link
+	store_word(data, 184, n.commands_sent)
+	store_word(data, 188, n.scan.mpdu_seen)
+	store_word(data, 192, n.scan.accepted)
+	store_word(data, 196, n.scan_idle_frames)
+	store_word(data, 200, 0)
+	store_word(data, 208, u32(n.failure))
+}
+
+// Could the desktop take this network?
+fn wlan_listable(net &Network) bool {
+	return net.channel >= 1 && net.channel <= 233
+}
+
+// How many networks pack_wlan_networks will list: the table's, less any the
+// desktop would reject.
+fn (n &Nic) wlan_listed() u32 {
+	mut listed := u32(0)
+	for i in 0 .. n.scan.count {
+		if wlan_listable(&n.scan.networks[i]) { listed++ }
+	}
+	return if listed > wlan_network_entries { u32(wlan_network_entries) } else { listed }
+}
+
+// Fill the 1552-byte network list, strongest first. The count in the header is
+// the number of entries actually written, so a skipped one cannot leave a hole.
+pub fn (n &Nic) pack_wlan_networks(data &u8) {
+	wlan_clear(data, wlan_networks_bytes)
+	store_word(data, 0, 1) // layout version
+	store_word(data, 8, if n.scan.active { u32(1) } else { u32(0) })
+	store_word(data, 12, u32(n.wlan_scan_error()))
+	mut written := u32(0)
+	for rank in 0 .. n.scan.count {
+		if written >= wlan_network_entries { break }
+		i := n.nth_strongest(rank)
+		if i < 0 { break }
+		net := &n.scan.networks[i]
+		if !wlan_listable(net) { continue }
+		offset := 16 + written * 48
+		len := if net.ssid_len > 32 { u8(32) } else { net.ssid_len }
+		unsafe { data[offset] = len }
+		unsafe { data[offset + 1] = if net.secure { u8(1) } else { u8(0) } }
+		store_half(data, offset + 2, net.channel)
+		mut rssi := int(net.rssi)
+		if rssi > 0 { rssi = 0 }
+		if rssi < -127 { rssi = -127 }
+		store_half(data, offset + 4, u16(i16(rssi)))
+		for k in 0 .. 6 { unsafe { data[offset + 8 + u32(k)] = net.bssid[k] } }
+		for k in 0 .. int(len) { unsafe { data[offset + 16 + u32(k)] = net.ssid[k] } }
+		written++
+	}
+	store_word(data, 4, written)
+}

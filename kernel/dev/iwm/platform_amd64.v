@@ -1,15 +1,30 @@
 // SPDX-License-Identifier: ISC
-// Attaches the Intel 7260 bring-up code to Vinix's PCI layer. For now it does
-// one thing: start the card, run the firmware's INIT image to "alive", log what
-// happened to /proc/bootlog, and put the card back to sleep. It joins no
-// network and attaches no interface, so it cannot disturb the wired one.
+// Attaches the Intel 7260 driver to Vinix's PCI layer. At probe it starts the card
+// (INIT image, then the REGULAR image, configured, one scan), logs every step to
+// /proc/bootlog, and leaves the card running so that /dev/wlan0 can scan again and
+// list what it heard. /dev/wlan0 follows the shared Wi-Fi ABI (see abi.v); it can
+// scan and list networks, switch the radio off and on, and report its state. It
+// cannot join a network (the ioctl answers "not supported") and attaches no IP
+// interface, so it cannot disturb the wired one.
+//
+// This file is glue: the logic that can be tested without hardware is in the other
+// files, and this one holds the locking and the device node only.
 @[has_globals]
 module iwm
 
+import acpisync
 import devcore
 import dma
+import errno
+import event.eventstruct
+import fs
 import fwload
+import katomic
+import klock
 import memory
+import resource
+import stat
+import usercopy
 import x86.kio
 
 __global (
@@ -21,8 +36,19 @@ __global (
 	// The parsed firmware borrows its bytes from card_image, so the two live and
 	// die together: card_fw is cleared whenever card_image is released. A global
 	// (rather than a local whose address is taken) keeps it off the heap, which
-	// the kernel never frees.
-	card_fw Firmware
+	// the kernel never frees. The image stays loaded while the card runs.
+	card_fw         Firmware
+	card_fw_missing bool // no usable microcode: the node answers, nothing runs
+	card_up         bool // the REGULAR image is running and configured
+	card_radio      bool // the radio is switched on (what the desktop toggles)
+	// The ioctls serialise on card_gate (a mutex that may be slept on); the
+	// scheduler's poll, which may not sleep, uses card_lock and card_busy. See
+	// card_claim.
+	card_gate voidptr
+	card_lock klock.Lock
+	card_busy bool
+	card_node WifiNode
+	card_box  &resource.Resource = unsafe { nil }
 )
 
 fn bus_read(_ voidptr, offset u32) u32 { return kio.mmin[u32](unsafe { &u32(card_regs + offset) }) }
@@ -55,6 +81,7 @@ fn card_matches(dev &devcore.Device) bool {
 }
 
 pub fn initialise() {
+	card_gate = acpisync.create(true)
 	devcore.register_driver(devcore.Driver{
 		name:     'iwm'
 		bus:      .pci
@@ -160,44 +187,49 @@ fn report_failure(phase &char, nic &Nic) {
 
 // INIT image: boot it, set up the command queue, read the MAC address, run the
 // calibration. Then restart the card and boot the REGULAR image, which is the
-// one that will do the radio work. Stops at the first step that fails and says
-// which.
-fn run_card() {
+// one that will do the radio work, configure it and run one scan. Stops at the
+// first step that fails and says which. Returns whether the card is left up and
+// usable: a scan that timed out or heard nothing still leaves it so (the next
+// scan may work); a failed start-up step or a card error does not.
+fn run_card() bool {
+	started := bus_clock(unsafe { nil })
 	if !card_nic.boot(&card_fw, .init) {
 		report_failure(c'INIT', &card_nic)
-		return
+		return false
 	}
 	report_alive(c'INIT', &card_nic)
 	if !card_nic.run_init_commands() {
 		report_failure(c'INIT', &card_nic)
-		return
+		return false
 	}
 	report_commands(&card_nic)
-	if !card_nic.radio_enabled { return }
+	if !card_nic.radio_enabled { return false }
 	card_nic.stop_device()
 	if !card_nic.boot(&card_fw, .regular) {
 		report_failure(c'REGULAR', &card_nic)
-		return
+		return false
 	}
 	report_alive(c'REGULAR', &card_nic)
 	if !card_nic.post_alive() {
 		report_failure(c'REGULAR', &card_nic)
-		return
+		return false
 	}
 	C.kprintf(c'iwm: REGULAR firmware alive with its command queue ready (queue %llu)\n',
 		u64(card_nic.cmd_queue))
 	if !card_nic.configure_regular() {
 		report_failure(c'REGULAR configuration', &card_nic)
 		report_config(&card_nic)
-		return
+		return false
 	}
 	report_config(&card_nic)
-	if !card_nic.run_scan() {
+	scanned := card_nic.run_scan()
+	if !scanned {
 		report_failure(c'scan', &card_nic)
-		report_scan(&card_nic) // whatever was heard before it went wrong
-		return
 	}
-	report_scan(&card_nic)
+	report_scan(&card_nic) // whatever was heard, also before a failure
+	C.kprintf(c'iwm: card up in %llu ms (INIT and REGULAR images, configuration and one scan)\n',
+		u64((bus_clock(unsafe { nil }) - started) / 1000000))
+	return scanned || !card_nic.failure.path_broken()
 }
 
 // What the REGULAR-image configuration did: every step's outcome, so a refused
@@ -350,7 +382,7 @@ fn card_probe(mut dev devcore.Device) bool {
 		return false
 	}
 	card_device = unsafe { dev }
-	card_fw = load_firmware() or { return true }
+	card_radio = true
 	card_nic = Nic{
 		hw:             Hardware{
 			read:    bus_read
@@ -367,25 +399,100 @@ fn card_probe(mut dev devcore.Device) bool {
 		}
 		host_int_quirk: true
 	}
+	// The node exists before the card is started, so a card that fails to start
+	// (or has no microcode) still answers with its state instead of vanishing.
+	if card_box == unsafe { nil } {
+		card_node.stat.mode = stat.ifchr | 0o600
+		card_node.stat.rdev = resource.create_dev_id()
+		card_node.stat.blksize = 1518
+		card_box = &resource.Resource(unsafe { &card_node })
+	}
+	fs.devtmpfs_add_device(card_box, 'wlan0')
+	acpisync.acquire(card_gate, 0xffff)
+	card_claim()
+	card_fw = load_firmware() or {
+		card_fw_missing = true
+		card_release()
+		acpisync.signal(card_gate)
+		return true
+	}
 	C.kprintf(c'iwm: hardware revision %08llx; starting INIT firmware\n', u64(bus_read(unsafe { nil },
 		csr_hw_rev)))
-	run_card()
-	card_nic.stop_device()
-	// The image was only borrowed by the parsed views, and nothing runs on the
-	// card now, so let go of both. The binding stays so the card stays owned.
-	card_fw = Firmware{}
-	fwload.release(card_image)
-	card_image = unsafe { nil }
+	_ = bring_up()
+	card_release()
+	acpisync.signal(card_gate)
 	return true
 }
 
+// ---- Running the card -----------------------------------------------------------
+
+// Start the card from cold and leave it running: the INIT image, then the REGULAR
+// image, configured, with one scan done. That sequence is the one confirmed on
+// silicon, so a restart repeats it exactly. The caller holds the gate and has
+// claimed the card (it sleeps). On failure the card is put back to sleep and the
+// failure stays in the Nic for the status to report.
+fn bring_up() bool {
+	card_up = false
+	if card_fw_missing { return false }
+	if run_card() {
+		card_up = true
+		return true
+	}
+	card_nic.stop_device()
+	return false
+}
+
+// Switch the card off: stop the firmware and let the hardware sleep.
+fn radio_off() {
+	card_up = false
+	card_nic.scan.active = false
+	card_nic.stop_device()
+}
+
+// The poll and the ioctls share the card. The ioctls serialise on card_gate, which
+// they may sleep on. The scheduler's poll may not sleep or wake anyone, so it never
+// takes the gate: it takes card_lock only for the moment it reads the receive ring,
+// and skips the card entirely while an ioctl has claimed it. card_lock is held for
+// microseconds and never across a sleep.
+fn card_claim() {
+	card_lock.acquire()
+	card_busy = true
+	card_lock.release()
+}
+
+fn card_release() {
+	card_lock.acquire()
+	card_busy = false
+	card_lock.release()
+}
+
+// Called by the scheduler's device poll. Reads what the card sent, which finishes
+// a scan in progress and keeps the receive ring from filling while nothing scans.
+// Sends no command and never sleeps; a scan that timed out is only flagged here
+// and is aborted by the next ioctl (settle_scan).
+pub fn poll() {
+	if !card_lock.test_and_acquire() { return }
+	if card_up && !card_busy {
+		if !card_nic.poll_scan() { _ = card_nic.poll_rx() }
+	}
+	card_lock.release()
+}
+
 fn card_shutdown(mut dev devcore.Device) {
-	if card_device != unsafe { nil } { card_nic.stop_device() }
+	if card_device == unsafe { nil } { return }
+	acpisync.acquire(card_gate, 0xffff)
+	card_claim()
+	radio_off()
+	card_release()
+	acpisync.signal(card_gate)
 }
 
 fn card_remove(mut dev devcore.Device) {
 	if card_device == unsafe { nil } { return }
-	card_nic.stop_device()
+	acpisync.acquire(card_gate, 0xffff)
+	card_claim()
+	radio_off()
+	_ = fs.devtmpfs_remove_device('wlan0', card_box)
 	dma.free_buffer(mut dev, card_pool)
 	card_pool = dma.Buffer{}
 	if card_image != unsafe { nil } {
@@ -394,4 +501,109 @@ fn card_remove(mut dev devcore.Device) {
 		card_image = unsafe { nil }
 	}
 	card_device = unsafe { nil }
+	card_release()
+	acpisync.signal(card_gate)
+}
+
+// ---- /dev/wlan0 -----------------------------------------------------------------
+
+struct WifiNode {
+pub mut:
+	stat     stat.Stat
+	refcount int
+	l        klock.Lock
+	event    eventstruct.Event
+	status   int
+	can_mmap bool
+}
+
+fn (mut d WifiNode) read(_ voidptr, _ voidptr, _ u64, _ u64) ?i64 {
+	errno.set(errno.enotsup)
+	return none
+}
+
+fn (mut d WifiNode) write(_ voidptr, _ voidptr, _ u64, _ u64) ?i64 {
+	errno.set(errno.enotsup)
+	return none
+}
+
+fn (mut d WifiNode) grow(_ voidptr, _ u64) ? {
+	errno.set(errno.eperm)
+	return none
+}
+
+fn (mut d WifiNode) mmap(_ voidptr, _ u64, _ int) voidptr { return unsafe { nil } }
+
+fn (mut d WifiNode) unref(_ voidptr) ? { katomic.dec(mut &d.refcount) }
+
+fn (mut d WifiNode) link(_ voidptr) ? { katomic.inc(mut &d.stat.nlink) }
+
+fn (mut d WifiNode) unlink(_ voidptr) ? { katomic.dec(mut &d.stat.nlink) }
+
+// The ioctls of the shared Wi-Fi ABI. What this driver does not do answers by
+// name (-95, not supported) rather than falling through to a generic error:
+// joining a network is not implemented, and the desktop is told so.
+fn (mut d WifiNode) ioctl(handle voidptr, request u64, arg voidptr) ?int {
+	acpisync.acquire(card_gate, 0xffff)
+	defer { acpisync.signal(card_gate) }
+	if card_device == unsafe { nil } {
+		errno.set(errno.enodev)
+		return none
+	}
+	card_claim()
+	defer { card_release() }
+	// A scan the poll found out of time is stopped here, where commands may sleep.
+	if card_up { _ = card_nic.settle_scan() }
+	mut result := 0
+	match request {
+		0x5700 {
+			mut data := [256]u8{}
+			card_nic.pack_wlan_status(WlanView{ firmware_missing: card_fw_missing, radio: card_radio },
+				unsafe { &data[0] })
+			if !usercopy.copy_to_user(u64(arg), unsafe { &data[0] }, 256) { result = -14 }
+		}
+		0x5702 {
+			card_radio = true
+			if !card_up && !bring_up() { result = if card_fw_missing { -2 } else { -5 } }
+		}
+		0x5703 { result = -95 } // joining is not implemented
+		0x5704 {
+			radio_off()
+			card_radio = false
+		}
+		0x5705 {
+			mut data := [4]u8{}
+			if !usercopy.copy_from_user(unsafe { &data[0] }, u64(arg), 4) {
+				result = -14
+			} else if data[0] > 1 || data[1] != 0 || data[2] != 0 || data[3] != 0 {
+				result = -22
+			} else if data[0] == 1 {
+				card_radio = true
+				if !card_up && !bring_up() { result = if card_fw_missing { -2 } else { -5 } }
+			} else {
+				radio_off()
+				card_radio = false
+			}
+		}
+		0x5706 {
+			if !card_up || !card_radio {
+				result = -100
+			} else if card_nic.scan.active {
+				result = -16
+			} else if !card_nic.start_scan() {
+				result = if card_nic.failure.path_broken() { -5 } else { -11 }
+			}
+		}
+		0x5707 {
+			mut data := [1552]u8{}
+			card_nic.pack_wlan_networks(unsafe { &data[0] })
+			if !usercopy.copy_to_user(u64(arg), unsafe { &data[0] }, 1552) { result = -14 }
+		}
+		else { return resource.default_ioctl(handle, request, arg) }
+	}
+	if result < 0 {
+		errno.set(u64(-result))
+		return none
+	}
+	return 0
 }

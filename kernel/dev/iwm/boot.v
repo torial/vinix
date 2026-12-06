@@ -286,6 +286,7 @@ pub fn (mut n Nic) boot(fw &Firmware, image ImageType) bool {
 	n.pend_group = 0
 	n.lenient_misses = 0
 	n.fw_err_ok = false
+	n.scan_idle_frames = 0
 	n.error_table = 0 // a table address from the previous image must not be read for this one
 	// These hold kilobytes; clear them in place rather than building a temporary.
 	unsafe { C.memset(voidptr(&n.scan), 0, sizeof(ScanState)) }

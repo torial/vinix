@@ -123,21 +123,24 @@ fn (mut n Nic) handle_frame(code u8, flags u8, idx u8, qid u8, payload &u8, plen
 	// Received radio frames, their PHY info and the scan-complete notifications
 	// never answer a host command, and whether the card marks them as unsolicited
 	// is not something to depend on: they are told apart by their code alone.
+	// While no scan runs they are stragglers (an aborted scan's last frames, the
+	// idle card's own traffic): counted, and kept out of the table and out of the
+	// next scan's completion flags.
 	match code {
 		notif_rx_phy {
-			n.scan_phy(payload, plen)
+			if n.scan.active { n.scan_phy(payload, plen) } else { n.scan_idle_frames++ }
 			return false
 		}
 		notif_rx_mpdu {
-			n.scan_mpdu(payload, plen)
+			if n.scan.active { n.scan_mpdu(payload, plen) } else { n.scan_idle_frames++ }
 			return false
 		}
 		notif_scan_iter_complete {
-			n.scan_iter_complete(payload, plen)
+			if n.scan.active { n.scan_iter_complete(payload, plen) } else { n.scan_idle_frames++ }
 			return false
 		}
 		notif_scan_offload_complete {
-			n.scan_offload_complete(payload, plen)
+			if n.scan.active { n.scan_offload_complete(payload, plen) } else { n.scan_idle_frames++ }
 			return false
 		}
 		else {}

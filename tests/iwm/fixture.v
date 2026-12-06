@@ -121,3 +121,46 @@ fn clean(rig &Rig) {
 	assert rig.card.rx_dropped == 0
 }
 
+
+// A rig whose REGULAR image is alive with its command queue ready, the PHY
+// database collected from the INIT image, the channel list read.
+fn regular_rig() &Rig {
+	mut rig := new_rig()
+	fw := cmd_firmware(true)
+	assert rig.nic.boot(&fw, .init)
+	assert rig.nic.run_init_commands()
+	rig.nic.stop_device()
+	assert rig.nic.boot(&fw, .regular)
+	assert rig.nic.post_alive()
+	assert rig.nic.stage == .queue_ready
+	return rig
+}
+
+fn configured_rig() &Rig {
+	mut rig := regular_rig()
+	assert rig.nic.configure_regular(), '${rig.nic.failure}'
+	assert rig.nic.stage == .configured
+	return rig
+}
+
+fn bss(n u8) []u8 { return [u8(0x02), 0x11, 0x22, 0x33, 0x44, n] }
+
+fn (n &Nic) ssid_at(i int) string {
+	mut s := []u8{}
+	for k in 0 .. int(n.scan.networks[i].ssid_len) { s << n.scan.networks[i].ssid[k] }
+	return s.bytestr()
+}
+
+fn (n &Nic) find_net(last_octet u8) int {
+	for i in 0 .. n.scan.count {
+		if n.scan.networks[i].bssid[5] == last_octet { return i }
+	}
+	return -1
+}
+
+fn counts_of(r &Rig, code u8) int {
+	mut k := 0
+	for c in r.card.commands { if c == code { k++ } }
+	return k
+}
+

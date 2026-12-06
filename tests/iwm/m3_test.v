@@ -8,48 +8,6 @@
 // not a gentle variation of a good one.
 module iwm
 
-// A rig whose REGULAR image is alive with its command queue ready, the PHY
-// database collected from the INIT image, the channel list read.
-fn regular_rig() &Rig {
-	mut rig := new_rig()
-	fw := cmd_firmware(true)
-	assert rig.nic.boot(&fw, .init)
-	assert rig.nic.run_init_commands()
-	rig.nic.stop_device()
-	assert rig.nic.boot(&fw, .regular)
-	assert rig.nic.post_alive()
-	assert rig.nic.stage == .queue_ready
-	return rig
-}
-
-fn configured_rig() &Rig {
-	mut rig := regular_rig()
-	assert rig.nic.configure_regular(), '${rig.nic.failure}'
-	assert rig.nic.stage == .configured
-	return rig
-}
-
-fn bss(n u8) []u8 { return [u8(0x02), 0x11, 0x22, 0x33, 0x44, n] }
-
-fn (n &Nic) ssid_at(i int) string {
-	mut s := []u8{}
-	for k in 0 .. int(n.scan.networks[i].ssid_len) { s << n.scan.networks[i].ssid[k] }
-	return s.bytestr()
-}
-
-fn (n &Nic) find_net(last_octet u8) int {
-	for i in 0 .. n.scan.count {
-		if n.scan.networks[i].bssid[5] == last_octet { return i }
-	}
-	return -1
-}
-
-fn counts_of(r &Rig, code u8) int {
-	mut k := 0
-	for c in r.card.commands { if c == code { k++ } }
-	return k
-}
-
 // ---- configuring ------------------------------------------------------------------
 
 fn test_the_regular_image_is_configured_in_the_reference_order() {
@@ -484,12 +442,113 @@ fn test_the_scan_is_refused_before_configuration() {
 
 fn test_frames_between_command_answers_do_not_confuse_the_command_path() {
 	mut rig := configured_rig()
-	// A beacon's PHY info and frame arrive ahead of the answer to the next command.
+	// A beacon's PHY info and frame arrive ahead of the answer to the next command,
+	// with no scan running: the command path is not confused, and the stragglers are
+	// counted but kept out of the network table.
 	rig.card.deliver(notif_rx_phy, 0, 0, rx_origin_firmware, rig.card.phy_payload(AirFrame{ channel: 1, energy: 50 }))
 	rig.card.deliver(notif_rx_mpdu, 0, 0, rx_origin_firmware, rig.card.mpdu_payload(air_beacon(bss(1), 'early', 1, 50, false)))
 	assert rig.nic.send_bt_config()
 	assert rig.nic.stray_responses == 0
-	assert rig.nic.scan.phy_seen == 1 && rig.nic.scan.mpdu_seen == 1
+	assert rig.nic.scan_idle_frames == 2
+	assert rig.nic.scan.phy_seen == 0 && rig.nic.scan.mpdu_seen == 0 && rig.nic.scan.count == 0
+}
+
+// ---- running a scan without blocking: start, poll, settle --------------------------
+
+fn test_a_scan_can_be_started_polled_and_finished_in_separate_steps() {
+	mut rig := configured_rig()
+	rig.card.air << air_beacon(bss(1), 'home24', 6, 52, true)
+	assert rig.nic.start_scan()
+	assert rig.nic.scan.active && rig.nic.stage == .configured
+	mut polls := 0
+	for rig.nic.poll_scan() {
+		rig.card.time += 1000000 // the caller, not the poll, lets time pass
+		polls++
+		assert polls < 100000
+	}
+	assert !rig.nic.scan.active && rig.nic.stage == .scanned
+	assert rig.nic.settle_scan() // nothing to settle
+	assert rig.nic.scan.count == 1 && rig.nic.ssid_at(0) == 'home24'
+	clean(rig)
+}
+
+// poll_scan runs from the scheduler's device poll: no command, no sleep.
+fn test_polling_a_scan_that_ran_out_of_time_sends_nothing_and_settling_aborts_it() {
+	mut rig := configured_rig()
+	rig.card.no_scan_done = true
+	assert rig.nic.start_scan()
+	sent := rig.card.commands.len
+	rig.card.time += u64(scan_deadline_ms + 1000) * 1000000
+	slept := rig.card.time
+	assert !rig.nic.poll_scan() // time is up: stop polling
+	assert rig.nic.scan.expired && rig.nic.scan.active
+	assert rig.card.commands.len == sent && rig.card.scan_aborts == 0 // the poll sent nothing
+	assert rig.card.time == slept // and did not sleep
+	assert !rig.nic.settle_scan()
+	assert rig.nic.failure == .scan_timeout && !rig.nic.scan.active && rig.nic.scan.aborted
+	assert rig.card.scan_aborts == 1
+	assert rig.nic.locks == 0 && !rig.nic.pend_active
+}
+
+fn test_a_card_error_during_a_scan_is_found_by_the_poll_and_failed_by_settling() {
+	mut rig := configured_rig()
+	rig.card.no_scan_done = true
+	assert rig.nic.start_scan()
+	rig.card.regs[csr_int / 4] |= int_bit_sw_err
+	assert !rig.nic.poll_scan()
+	assert rig.nic.scan.hw_error && rig.nic.scan.active && rig.nic.failure == .none
+	assert !rig.nic.settle_scan()
+	assert rig.nic.failure == .hardware_error && !rig.nic.scan.active
+	// A card that raised an error stays refused until it is restarted.
+	assert !rig.nic.start_scan()
+	assert rig.nic.failure == .hardware_error
+}
+
+// The attacker for "a straggler becomes a result": the previous scan's last beacon
+// and its completion notice arrive while nothing is scanning.
+fn test_stragglers_between_scans_reach_neither_the_table_nor_the_next_scans_completion() {
+	mut rig := configured_rig()
+	rig.card.air << air_beacon(bss(1), 'first', 1, 50, false)
+	assert rig.nic.run_scan()
+	assert rig.nic.scan.count == 1
+	rig.card.deliver(notif_rx_phy, 0, 0, rx_origin_firmware, rig.card.phy_payload(AirFrame{ channel: 6, energy: 60 }))
+	rig.card.deliver(notif_rx_mpdu, 0, 0, rx_origin_firmware, rig.card.mpdu_payload(air_beacon(bss(9), 'ghost', 6, 40, false)))
+	rig.card.deliver(notif_scan_iter_complete, 0, 0, rx_origin_firmware, [u8(1), 1, 0, 13])
+	rig.nic.drain_rx(5)
+	assert rig.nic.scan_idle_frames == 3
+	assert rig.nic.scan.count == 1 && rig.nic.find_net(9) == -1
+	// The next scan must wait for its own completion, not take the stale one.
+	rig.card.no_scan_done = true
+	assert rig.nic.start_scan()
+	assert !rig.nic.scan.iter_done && !rig.nic.scan.offload_done
+}
+
+fn test_a_second_scan_replaces_the_first_and_a_failed_one_does_not_block_the_next() {
+	mut rig := configured_rig()
+	rig.card.air << air_beacon(bss(1), 'first', 1, 50, false)
+	assert rig.nic.run_scan()
+	assert rig.nic.stage == .scanned && rig.nic.ssid_at(0) == 'first'
+	// The air changes; the second scan reports the new picture only.
+	rig.card.air = [air_beacon(bss(2), 'second', 11, 45, false)]
+	assert rig.nic.run_scan()
+	assert rig.nic.scan.count == 1 && rig.nic.ssid_at(0) == 'second'
+	// A scan that times out is a failure for that scan alone.
+	rig.card.no_scan_done = true
+	assert !rig.nic.run_scan()
+	assert rig.nic.failure == .scan_timeout
+	rig.card.no_scan_done = false
+	assert rig.nic.run_scan()
+	assert rig.nic.failure == .none && rig.nic.stage == .scanned && rig.nic.ssid_at(0) == 'second'
+	clean(rig)
+}
+
+fn test_a_scan_cannot_be_started_over_a_running_one() {
+	mut rig := configured_rig()
+	rig.card.no_scan_done = true
+	assert rig.nic.start_scan()
+	n := counts_of(rig, cmd_scan_request)
+	assert !rig.nic.start_scan()
+	assert counts_of(rig, cmd_scan_request) == n // no second request went out
 }
 
 // ---- attackers on the receive path ------------------------------------------------
