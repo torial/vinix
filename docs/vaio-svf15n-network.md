@@ -536,3 +536,14 @@ A per-channel frame count (from the PHY info) is the cheapest discriminator, and
 a comparison with a phone's channel list is the independent one.
 
 `/dev/wlan0` is not wired yet; the Settings label is still hardcoded.
+
+Update (same day): the open observation is largely resolved. A Windows scan from
+another machine saw the same access point's 5 GHz radio (`94:2a:6f:14:76:55`,
+channel 40, matching the user's phone), and the user reports every device on
+their router's 2.4 GHz radio is on channel 1, which is where the Vaio heard
+`Torial` (`94:2a:6f:14:76:54`, 2.4 GHz twin of that radio). So the 2.4 GHz scan
+agrees with an independent source for the user's own network. Not established:
+that no other access point exists on channels 2-13 (nothing else was reported
+by either scanner, which fits a quiet neighbourhood). A per-channel frame
+count is still the cheap way to make "the firmware listened on all 13" visible
+in the log; it is not needed to call the scan working.
