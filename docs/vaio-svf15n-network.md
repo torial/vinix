@@ -767,3 +767,8 @@ clean origin/master checkout, so "pre-existing" rests on the file list, not on a
 baseline run. A dry run of the harness also needs the kernel dependencies
 (`kernel/get-deps`); a checkout without them fails with "Please run the ./get-deps
 script first", which is not a result.
+
+Radio toggle (owner, same session): Settings "Turn off" then "Turn on" works, and after it
+the list's signal strengths are refreshed. That confirms ioctl 0x5705 (radio) and the
+restart behind it on silicon. Not covered: the exact elapsed time of the restart, and
+whether the list is empty while the radio is off (not photographed).
