@@ -1137,3 +1137,21 @@ counters to `/proc/bootlog`; takes no name).
 - **What is not known.** Whether the firmware delivers data frames and broadcasts as modelled, whether it accepts the MAC context
   MODIFY, power table and quota command, whether lowest-rate data without `LQ_CMD` is acknowledged, and whether DHCP completes.
   `join-bare` exists to separate the first of these from the rest; `report` shows every counter in one place.
+
+### test11 (2026-12-07): the data path on a release-based image
+
+`vinix-vaio-test11.iso` (sha256 `7f33e58722310dffa93ed651f4508e002928ed31e9283cf93d86f3d205583ddf`) is the release base plus
+the driver commits (`vaio-net-rel`: `c1237ce37` core, `82e72bcb8` glue, `f6f6dee41` tests, `7effa61ed` import). Its Settings is still the
+old release one, so the join is a Terminal line (`join NAME`; fallback `join-bare NAME`; `report`). Test sheet:
+`C:\Projects\vaio-test-iso-out\TEST-SHEET-test11.md`.
+
+- Checks before hardware: the iwm suite passes (10 of 10) in both trees; the release kernel builds; the ISO's kernel is
+  byte-identical to the build; the strings `join-bare`, `attached to the network stack`, `data path %s%s` and
+  `after the association:` are present in it (a string that is not in it counts 0); QEMU boots it to the desktop with no panic.
+  QEMU has no 7260, so none of the glue ran.
+- Release-base differences met on the cherry-pick: the base lacks the `usb_ecm` and `linuxkpi` driver ids (6 and 7), so
+  `driver_iwm` is 8 with no 6 or 7 defined there; the base imports `netcore` anonymously (`import netcore as _`) and `inet.v` needed a
+  named import for `netcore.driver_iwm` (the first release build failed on that). Driver id 8 must stay equal in `netcore/core.v`
+  and `inet.v`; in the release tree `inet.v` takes it from netcore, so they cannot differ.
+- Mutants: the 41 new ones are all killed on `vaio-join` (31 data, 11 post, 8 parse: the data count was 28 of 31 until two
+  invalid target texts were corrected and one equivalent mutant was replaced by a test of the real defect).
