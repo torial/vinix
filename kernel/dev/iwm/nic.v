@@ -192,6 +192,14 @@ pub mut:
 	join           JoinReport
 	join_active    bool // a MAC context (and what hangs on it) may exist in the firmware
 	assoc          AssocReport
+	// After the association: the beacon heard from the access point (its timing goes into the MAC
+	// context), the commands sent once the association id was known, and the data path itself.
+	beacon         BeaconInfo
+	post           PostReport
+	data           DataState
+	rx_stamp       u32  // the device timestamp of the latest receive PHY notification
+	fw_quota_v2    bool // the firmware's TIME_QUOTA command has the low-latency word (API bit 38)
+	fw_dynamic_quota bool // the firmware divides time between bindings itself (capability bit 44)
 	// M4 transmit: the next slot of station queue 5, the slots still waiting for their answer
 	// (bit per slot), the slot the caller is waiting on, and the rate every frame is sent at.
 	tx                  TxReport

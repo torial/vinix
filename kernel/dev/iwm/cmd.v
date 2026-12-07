@@ -128,9 +128,16 @@ fn (mut n Nic) handle_frame(code u8, flags u8, idx u8, qid u8, payload &u8, plen
 	// next scan's completion flags.
 	match code {
 		notif_rx_phy {
-			// While an association waits for its answer the PHY info is not needed (the frame is
-			// matched by address, not by channel), so it is dropped without counting as a straggler.
-			if n.scan.active { n.scan_phy(payload, plen) } else if n.assoc.waiting == 0 { n.scan_idle_frames++ }
+			// The card's own clock at the start of the frame (a beacon's timing needs it).
+			if plen >= 8 { n.rx_stamp = n.frame_word(payload, 4) }
+			// While an association waits for its answer, or the data path runs, the PHY info is not
+			// needed (the frame is matched by address, not by channel), so it is dropped without
+			// counting as a straggler.
+			if n.scan.active {
+				n.scan_phy(payload, plen)
+			} else if n.assoc.waiting == 0 && !n.data.up {
+				n.scan_idle_frames++
+			}
 			return false
 		}
 		notif_rx_mpdu {
@@ -138,6 +145,8 @@ fn (mut n Nic) handle_frame(code u8, flags u8, idx u8, qid u8, payload &u8, plen
 				n.scan_mpdu(payload, plen)
 			} else if n.assoc.waiting != 0 {
 				n.take_join_mpdu(payload, plen)
+			} else if n.data.up {
+				n.take_data_mpdu(payload, plen)
 			} else {
 				n.scan_idle_frames++
 			}

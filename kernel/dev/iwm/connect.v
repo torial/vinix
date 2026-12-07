@@ -80,6 +80,7 @@ pub mut:
 	rx_not_ours u32 // another address, or not a management frame
 	rx_other    u32 // a management frame of a kind that is not an answer
 	rx_bad      u32 // the awaited kind, but not an answer (wrong algorithm or sequence, too short)
+	rx_beacon   u32 // beacons from the access point (kept for their timing, not counted as strays)
 	result      AssocResult
 }
 
@@ -159,6 +160,14 @@ fn (mut n Nic) take_join_mpdu(payload &u8, plen u32) {
 	}
 	f := unsafe { payload + rx_mpdu_header_bytes }
 	control := load_half(f, 0)
+	// A beacon from the access point is not an answer, but its timing is wanted once we are
+	// associated (see post.v): kept, and not counted as a stray.
+	if control & 0x00fc == fc_beacon && length >= mgmt_header_bytes && same_addr(f, 10, n.join.bssid) &&
+		same_addr(f, 16, n.join.bssid) {
+		n.assoc.rx_beacon++
+		n.note_beacon(f, length)
+		return
+	}
 	// Version 0, type management, no distribution-system bits; sent by the access point to us.
 	if control & 0x030f != 0 || !same_addr(f, 4, n.mac) || !same_addr(f, 10, n.join.bssid) ||
 		!same_addr(f, 16, n.join.bssid) {
@@ -238,6 +247,7 @@ pub fn (mut n Nic) associate(net &Network) AssocResult {
 		return .refused_state
 	}
 	n.assoc = AssocReport{ attempted: true }
+	n.beacon = BeaconInfo{} // timing is wanted from this access point, heard from now on
 	mut frame := [assoc_frame_max]u8{}
 	// Authentication.
 	alen := auth_request(n.mac, net.bssid, &frame[0])

@@ -154,6 +154,22 @@ mut:
 	ap_ignored       int
 	ap_ignored_why   []string
 	ap_sent          [][]u8
+	// M4 data path: the commands that follow the association (the bodies the card accepted), what
+	// the access point heard from the host, and the timing its beacons carry. Everything the model
+	// checks about those commands is typed from the reference's layouts, not from the driver's.
+	mac_modified     int
+	mac_modify_body  []u8
+	mcast_body       []u8
+	power_body       []u8
+	quota_body       []u8
+	ap_data_heard    [][]u8 // 802.11 data frames as they went on the air
+	ap_eth_rx        [][]u8 // and each one as the Ethernet frame it carried
+	ap_stamp         u32    // the device time stamp in the PHY info of frames it sends
+	ap_tsf           u64 = 0x0000000100000000 // the clock its beacons carry
+	ap_dtim_period   u8 = 2
+	ap_dtim_count    u8 = 1
+	ap_beacon_tu     u16 = 100
+	ap_no_tim        bool // its beacons carry no TIM element
 	// The radio: frames heard during a scan, in the order they arrive. They are
 	// held until the host has posted receive buffers, as the card's FIFO would.
 	air             []AirFrame
@@ -713,6 +729,10 @@ fn (mut c FakeCard) respond(code u8, group u8, idx u8, q u8, body []u8) {
 			c.answer(code, idx, q, if ok { flags } else { flags | cmd_flag_failed }, [])
 		}
 		cmd_mac_context {
+			if c.mac_ctx && body.len == 148 && body[4] == 2 {
+				c.respond_mac_modify(code, idx, q, flags, body)
+				return
+			}
 			// action 4, type 8 (5 = BSS station), node address 16, BSSID 24, ack rates 32 and 36,
 			// filter flags 52, access category table 60 (8 bytes each, indexed by FIFO).
 			mut ok := body.len == 148 && !c.mac_ctx && body[0] == 0 && body[4] == 1 && body[8] == 5
@@ -788,6 +808,30 @@ fn (mut c FakeCard) respond(code u8, group u8, idx u8, q u8, body []u8) {
 			if !c.no_abort_done {
 				c.pending << PendingFrame{ code: notif_scan_offload_complete, keep: true, at: c.time + 150_000_000, payload: [u8(2), 0, 0, 0] }
 			}
+		}
+		0xd0 { // MCAST_FILTER_CMD: filter_own 0, port 1, count 2, pass_all 3, bssid 4
+			mut ok := c.mac_ctx && body.len == 12 && body[0] == 1 && body[1] == 0 && body[2] == 0 && body[3] == 1
+			if ok { for i in 0 .. 6 { if body[4 + i] != c.mac_ctx_bssid[i] { ok = false } } }
+			if ok { c.mcast_body = body.clone() }
+			c.answer(code, idx, q, if ok { flags } else { flags | cmd_flag_failed }, [])
+		}
+		0xa9 { // MAC_PM_POWER_TABLE: id and colour 0, flags 4, keep alive seconds 6; 40 bytes
+			ok := c.mac_ctx && body.len == 40 && w32(body, 0) == 0 && w16(body, 6) >= 25
+			if ok { c.power_body = body.clone() }
+			c.answer(code, idx, q, if ok { flags } else { flags | cmd_flag_failed }, [])
+		}
+		0x2c { // TIME_QUOTA_CMD: four bindings of {id_and_color, quota, max_duration[, low_latency]}
+			stride := if body.len == 64 { 16 } else { 12 }
+			mut ok := c.binding && (body.len == 48 || body.len == 64)
+			if ok {
+				// Binding 0 holds the whole session; the other three are named invalid with nothing.
+				ok = w32(body, 0) == 0 && w32(body, 4) == 128 && w32(body, 8) == 0
+				for k in 1 .. 4 {
+					ok = ok && w32(body, k * stride) == 0xffffffff && w32(body, k * stride + 4) == 0
+				}
+			}
+			if ok { c.quota_body = body.clone() }
+			c.answer(code, idx, q, if ok { flags } else { flags | cmd_flag_failed }, [])
 		}
 		else {
 			c.answer(code, idx, q, cmd_flag_failed, [])
@@ -1122,6 +1166,10 @@ fn (mut c FakeCard) take_tx(q u32, idx u32, tfd u64, table u64) {
 // `ap_ignored_why`. What the real access point does with the same frame is not established.
 fn (mut c FakeCard) ap_hear(frame []u8) {
 	if !c.ap_on { return }
+	if frame.len >= 24 && frame[0] & 0x0c == 0x08 {
+		c.ap_hear_data(frame)
+		return
+	}
 	if frame.len < 26 {
 		c.ap_ignore('${frame.len} bytes')
 		return
@@ -1243,4 +1291,135 @@ fn (mut c FakeCard) ap_send(kind u8, body []u8) {
 fn (mut c FakeCard) ap_ignore(why string) {
 	c.ap_ignored++
 	c.ap_ignored_why << why
+}
+
+// ---- the data path: what an access point does with data frames -----------------------------
+
+// A data frame from the host, checked against the standard's layout: to the distribution system,
+// addressed to this access point from this station, a null frame (no body) or an RFC 1042
+// encapsulated Ethernet frame. The Ethernet frame it carried is kept for the test to read.
+fn (mut c FakeCard) ap_hear_data(frame []u8) {
+	c.ap_data_heard << frame.clone()
+	if frame[1] & 3 != 1 {
+		c.ap_ignore('data frame without ToDS only: ${frame[1]:x}')
+		return
+	}
+	for i in 0 .. 6 {
+		if frame[4 + i] != c.ap_bssid[i] {
+			c.ap_ignore('data frame addressed to another access point')
+			return
+		}
+		if frame[10 + i] != model_mac[i] {
+			c.ap_ignore('data frame from another station')
+			return
+		}
+	}
+	subtype := frame[0] >> 4
+	if subtype == 4 { return } // null function: nothing to deliver
+	if subtype != 0 || frame.len < 32 {
+		c.ap_ignore('data subtype ${subtype}, ${frame.len} bytes')
+		return
+	}
+	if frame[24] != 0xaa || frame[25] != 0xaa || frame[26] != 3 || frame[27] != 0 || frame[28] != 0 || frame[29] != 0 {
+		c.ap_ignore('LLC header ${frame[24..30]}')
+		return
+	}
+	mut eth := []u8{}
+	eth << frame[16..22] // destination
+	eth << frame[10..16] // source
+	eth << frame[30..32] // type
+	eth << frame[32..]
+	c.ap_eth_rx << eth
+}
+
+// One frame from the access point to the host, built by the caller, with the PHY info that
+// carries the device time stamp.
+fn (mut c FakeCard) ap_emit(f []u8) {
+	c.ap_sent << f
+	a := AirFrame{ channel: 6, energy: 50, frame: f, status: if c.ap_bad_crc { u32(2) } else { u32(3) } }
+	mut phy := c.phy_payload(a)
+	put32(phy.data, 4, c.ap_stamp)
+	c.queue_notification(notif_rx_phy, phy)
+	c.queue_notification(notif_rx_mpdu, c.mpdu_payload(a))
+}
+
+// A data frame from the access point: ToDS 0, FromDS 1, destination, the access point, source,
+// then RFC 1042 LLC and the payload.
+fn (mut c FakeCard) ap_data_frame(da []u8, sa []u8, ethertype u16, payload []u8) []u8 {
+	mut f := []u8{len: 24}
+	f[0] = 0x08
+	f[1] = 0x02
+	for i in 0 .. 6 {
+		f[4 + i] = da[i]
+		f[10 + i] = c.ap_bssid[i]
+		f[16 + i] = sa[i]
+	}
+	f << [u8(0xaa), 0xaa, 3, 0, 0, 0, u8(ethertype >> 8), u8(ethertype & 0xff)]
+	f << payload
+	return f
+}
+
+fn (mut c FakeCard) ap_send_data(da []u8, sa []u8, ethertype u16, payload []u8) {
+	f := c.ap_data_frame(da, sa, ethertype, payload)
+	c.ap_emit(f)
+}
+
+// A beacon from the access point: broadcast, with the clock, the interval, the capabilities, the
+// SSID, the rates and (unless `ap_no_tim`) a TIM element carrying the DTIM count and period.
+fn (mut c FakeCard) ap_beacon_frame() []u8 {
+	mut f := []u8{len: 24}
+	f[0] = 0x80
+	for i in 0 .. 6 {
+		f[4 + i] = 0xff
+		f[10 + i] = c.ap_bssid[i]
+		f[16 + i] = c.ap_bssid[i]
+	}
+	mut body := []u8{len: 12}
+	put32(body.data, 0, u32(c.ap_tsf))
+	put32(body.data, 4, u32(c.ap_tsf >> 32))
+	put16(body.data, 8, c.ap_beacon_tu)
+	put16(body.data, 10, 0x0401)
+	f << body
+	f << [u8(0), u8(c.ap_ssid.len)]
+	f << c.ap_ssid
+	f << [u8(1), 4, 0x82, 0x84, 0x8b, 0x96]
+	f << [u8(3), 1, 6]
+	if !c.ap_no_tim { f << [u8(5), 4, c.ap_dtim_count, c.ap_dtim_period, 0, 0] }
+	return f
+}
+
+fn (mut c FakeCard) ap_send_beacon() {
+	f := c.ap_beacon_frame()
+	c.ap_emit(f)
+}
+
+// The MAC context update the driver sends after the association. The model accepts it only when
+// every field agrees with the beacon it last sent and with the association it answered; the
+// offsets are typed from the reference's iwm_mac_data_sta, on purpose not from the driver's constants.
+fn (mut c FakeCard) respond_mac_modify(code u8, idx u8, q u8, flags u8, body []u8) {
+	mut ok := w32(body, 0) == 0 && body[8] == 5
+	if ok { for i in 0 .. 6 { if body[16 + i] != model_mac[i] || body[24 + i] != c.mac_ctx_bssid[i] { ok = false } } }
+	ok = ok && body[52] & 0x04 != 0 // group frames always
+	assoc := w32(body, 100)
+	if ok && assoc == 1 {
+		bi := w32(body, 116)
+		dtim := w32(body, 124)
+		off := u32(c.ap_dtim_count) * u32(c.ap_beacon_tu) * 1024
+		ok = body[52] & 0x40 == 0 // the station block replaces the foreign-beacon filter
+		ok = ok && bi == u32(c.ap_beacon_tu) && w32(body, 120) == 0xffffffff / bi
+		ok = ok && dtim == bi * u32(c.ap_dtim_period) && w32(body, 128) == 0xffffffff / dtim
+		ok = ok && w32(body, 132) == 10 && w32(body, 136) == u32(c.ap_aid & 0x3fff)
+		ok = ok && w32(body, 104) == c.ap_stamp + off && w32(body, 140) == c.ap_stamp
+		tsf := u64(w32(body, 108)) | (u64(w32(body, 112)) << 32)
+		ok = ok && tsf == c.ap_tsf + u64(off)
+	} else if ok {
+		// No timing known: the context as it was, beacons still passed to the host, no station block.
+		ok = assoc == 0 && body[52] & 0x40 != 0
+		for i in 100 .. 148 { if body[i] != 0 { ok = false } }
+	}
+	if ok {
+		c.mac_modified++
+		c.mac_modify_body = body.clone()
+	}
+	c.answer(code, idx, q, if ok { flags } else { flags | cmd_flag_failed }, [])
 }

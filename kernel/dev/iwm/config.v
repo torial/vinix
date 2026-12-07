@@ -105,6 +105,7 @@ pub fn (mut n Nic) configure_regular() bool {
 	n.join = JoinReport{}
 	n.join_active = false
 	n.assoc = AssocReport{}
+	n.data_reset()
 	n.tx = TxReport{}
 	n.tx_cur = 0
 	n.tx_busy = 0

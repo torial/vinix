@@ -25,6 +25,7 @@ pub enum TxKind {
 }
 
 pub enum TxOutcome {
+	queued    // on the queue, answer not waited for (the data path)
 	acked     // the firmware reports the frame sent and, where one is due, acknowledged
 	failed    // answered, but not as a success: see Nic.tx.last_status
 	timed_out // no answer within the wait: the slot stays busy
@@ -94,9 +95,14 @@ fn (mut n Nic) tx_update_sched(queue u32, idx u32, frame_len u32) {
 	if idx < 64 { store_half(table, (u32(256) + idx) * 2, val) }
 }
 
-// Send `frame` (an 802.11 frame whose first `hdr_len` bytes are its header, without the FCS) and
-// wait for the firmware's answer. A refusal sends nothing.
-pub fn (mut n Nic) tx_frame(frame &u8, frame_len u32, hdr_len u32, kind TxKind) TxOutcome {
+// Put `frame` (an 802.11 frame whose first `hdr_len` bytes are its header, without the FCS) on the
+// queue and ring the doorbell, without waiting for the firmware's answer: `.queued`, or the reason
+// nothing was sent (`.refused`, `.fault`). The slot stays busy until the answer frees it
+// (`take_tx_response`) or the data path's reaper does. With `hold` the NIC lock taken for the
+// doorbell is left held for the caller (who releases it) and the slot is named as the one being
+// waited for; without it the lock is released before returning. Never sleeps beyond the NIC lock
+// itself, which is immediate while the data path holds the card awake.
+fn (mut n Nic) tx_submit(frame &u8, frame_len u32, hdr_len u32, kind TxKind, hold bool) TxOutcome {
 	if !n.join.complete || !n.station_queue_ready || n.tx_bufs.bus == 0 {
 		n.tx.refused_state++
 		return .refused
@@ -182,12 +188,25 @@ pub fn (mut n Nic) tx_frame(frame &u8, frame_len u32, hdr_len u32, kind TxKind) 
 	n.tx_update_sched(queue, idx, frame_len)
 	n.hw.barrier()
 	n.tx_busy |= u32(1) << slot
-	n.tx_wait_idx = idx
-	n.tx_wait_done = false
+	if hold {
+		n.tx_wait_idx = idx
+		n.tx_wait_done = false
+	}
+	n.data.sent_ns[slot] = n.hw.clock(n.hw.cookie)
 	n.tx_cur = (idx + 1) & u32(tx_ring_count - 1)
 	n.tx.sent++
 	n.tx.last_len = frame_len
 	n.wr(hbus_targ_wrptr, (queue << 8) | n.tx_cur)
+	if !hold { n.nic_unlock() }
+	return .queued
+}
+
+// Send `frame` and wait for the firmware's answer. A refusal sends nothing. The NIC lock is held
+// until the answer is in (or the wait runs out) so the card cannot go to sleep with the frame in
+// flight.
+pub fn (mut n Nic) tx_frame(frame &u8, frame_len u32, hdr_len u32, kind TxKind) TxOutcome {
+	outcome := n.tx_submit(frame, frame_len, hdr_len, kind, true)
+	if outcome != .queued { return outcome }
 	mut hw_error := false
 	for _ in 0 .. tx_wait_ms {
 		_ = n.poll_rx()
@@ -243,6 +262,7 @@ fn (mut n Nic) take_tx_response(idx u8, qid u8, payload &u8, plen u32) {
 
 pub fn tx_outcome_name(o TxOutcome) &char {
 	return match o {
+		.queued { c'queued, answer not waited for' }
 		.acked { c'acknowledged' }
 		.failed { c'sent, not acknowledged (the firmware reported a failure)' }
 		.timed_out { c'no answer from the firmware' }

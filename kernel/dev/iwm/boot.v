@@ -279,6 +279,8 @@ pub fn (mut n Nic) boot(fw &Firmware, image ImageType) bool {
 	n.done_by_status = 0
 	n.done_by_readback = 0
 	n.fw_flags = fw.flags
+	n.fw_quota_v2 = fw.has_api(tlv_api_quota_low_latency)
+	n.fw_dynamic_quota = fw.has_capa(tlv_capa_dynamic_quota)
 	n.cmd_cur = 0
 	n.pend_active = false
 	n.pend_done = false

@@ -455,6 +455,25 @@ const first_ofdm_rate = 4
 const last_legacy_rate = 15
 const rate_basic_bit = u8(0x80)
 
+// ---- After the association (M4, data path) ---------------------------------------------
+// What the reference's iwm_run sends once the access point has given an association id: the MAC
+// context again with the id and the beacon timing, the multicast filter, the MAC power table
+// and the time quota. The layouts are the reference's (OpenBSD if_iwmreg.h).
+const cmd_time_quota = u8(0x2c)
+const cmd_mac_power_table = u8(0xa9)
+const cmd_mcast_filter = u8(0xd0)
+const tlv_api_quota_low_latency = u32(38)
+const tlv_capa_dynamic_quota = u32(44)
+const mac_station_block = 100 // where the station union starts inside the MAC context command
+const mac_power_cmd_bytes = 40
+const mac_power_keep_alive_min_s = u32(25) // IWM_POWER_KEEP_ALIVE_PERIOD_SEC
+const mcast_filter_cmd_bytes = 12
+const time_quota_v1_bytes = 48 // four bindings of {id_and_color, quota, max_duration}
+const time_quota_v2_bytes = 64 // and a low-latency word each
+const time_quota_max = u32(128) // IWM_MAX_QUOTA: fragments in the firmware's scheduling session
+const time_unit_us = u32(1024) // one 802.11 time unit
+const fc_beacon = u16(0x0080)
+
 // ---- Transmitting a frame (M4) --------------------------------------------------------
 // TX command layout (OpenBSD iwm_tx_cmd, API v6, 56 bytes): len 0, offload_assist 2, tx_flags 4,
 // scratch 8, rate_n_flags 12, sta_id 16, sec_ctl 17, initial_rate_index 18, key 20, life_time 40,

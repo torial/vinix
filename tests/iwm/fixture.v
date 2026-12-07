@@ -218,3 +218,47 @@ fn ap_rig() (&Rig, Network) {
 	start_ap(mut rig, &net)
 	return rig, net
 }
+
+// ---- the data path, shared by its test files ----
+
+fn associate_rig(rig &Rig, net &Network) AssocResult {
+	mut r := unsafe { rig }
+	return r.nic.associate(net)
+}
+
+fn finish_rig(rig &Rig, net &Network, modify bool) bool {
+	mut r := unsafe { rig }
+	return r.nic.finish_association(net, modify)
+}
+
+// The station's address and the access point's as the fixed-size arrays the codec takes.
+fn mac_arr() [6]u8 {
+	mut m := [6]u8{}
+	for i in 0 .. 6 { m[i] = model_mac[i] }
+	return m
+}
+
+fn bssid_arr(last u8) [6]u8 {
+	mut m := [6]u8{}
+	b := bss(last)
+	for i in 0 .. 6 { m[i] = b[i] }
+	return m
+}
+
+// A rig whose station is associated to the modelled access point (which sent a beacon with a
+// DTIM count of 1 and period of 2 on the way) and whose data path is up.
+fn data_rig() (&Rig, Network) {
+	mut rig, net := ap_rig()
+	rig.card.ap_stamp = 7000
+	rig.card.ap_send_beacon()
+	assert associate_rig(rig, &net) == .associated, '${rig.nic.assoc} ${rig.card.ap_ignored_why}'
+	assert finish_rig(rig, &net, true), '${rig.nic.post} ${rig.nic.failure}'
+	return rig, net
+}
+
+// Hand the frames the access point has queued to the driver, as the poll would.
+fn deliver_rig(rig &Rig) {
+	mut r := unsafe { rig }
+	r.card.pump()
+	_ = r.nic.poll_rx()
+}
