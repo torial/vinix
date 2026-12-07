@@ -848,3 +848,30 @@ control (the string `Intel Wireless-N 7260` present in the Settings binary insid
 - Set aside: WPA2 first (needs the same data path plus the supplicant, so open comes first); sharing
   ath10k's `station.v` (would couple two drivers; copied instead); letting the firmware's UMAC drive the
   association (the 7260 image has no UMAC).
+
+### M4 command layouts read from the reference (2026-12-06; not yet implemented or run)
+
+From OpenBSD `if_iwmreg.h` / `if_iwm.c` (all little-endian, packed). Lengths are the reference's
+`sizeof`, computed here from the field lists; they are checked against the model before use.
+
+| Command | Code | Layout | Bytes |
+|---|---|---|---|
+| `MAC_CONTEXT_CMD` | 0x28 | id_and_color, action, mac_type(5 = BSS station), tsf_id(0), node_addr[6]+2, bssid[6]+2, cck_rates, ofdm_rates, protection_flags, cck_short_preamble, short_slot, filter_flags, qos_flags, ac[5]{cw_min u16, cw_max u16, aifsn u8, fifos u8, txop u16}, then the station block {is_assoc, dtim_time, dtim_tsf u64, bi, bi_reciprocal, dtim_interval, dtim_reciprocal, listen_interval, assoc_id, assoc_beacon_arrive_time} in a 48-byte union | 148 |
+| `BINDING_CONTEXT_CMD` | 0x2b | id_and_color, action, macs[3], phy, lmac_id (v2; v1 has no lmac_id) | 28 (v1: 24) |
+| `TIME_EVENT_CMD` | 0x29 | id_and_color, action, id(0 = BSS station aggressive assoc), apply_time, max_delay, depends_on, interval, duration, repeat u8, max_frags u8, policy u16; answer {status, id, unique_id, id_and_color} | 36 |
+| `PHY_CONTEXT_CMD` | 0x08 | as the three contexts already sent (action 2 = modify to change the channel) | existing |
+| `ADD_STA` | 0x18 | v7 as for the auxiliary station, with the station's id, MAC, tid_disable_tx and the BSS client queue in tfd_queue_msk | 44 |
+
+Sequence in `iwm_auth`: PHY context update to the AP's channel; MAC context ADD (filter flags: accept
+group frames, plus beacons while not associated); binding ADD; ADD_STA; time event "protect session"
+with duration = 2 beacon intervals and max_delay = interval / 2, policy = host event start | host event
+end | start immediately. `iwm_run` (after association): ADD_STA update, MAC context MODIFY with
+`is_assoc` and the AID, smart-FIFO config, multicast allowance, then power and rate setup.
+
+Uncertainties that hardware or the firmware's own TLV flags must settle, not guesses to ship:
+- Which versions the 7260-17 image uses (time event v1 or v2, binding v1 or v2): the TLV flags/API
+  words say; the parser has to expose them and the driver has to refuse an unknown combination by name.
+- The time-event answer: the header comment says bit 0 of `status` is success, while the reference code
+  treats `status == 0` as success. Log the raw word and accept neither silently until a run shows it.
+- Quotas (`TIME_QUOTA_CMD`) are set by the reference after association; whether a lone station needs them
+  on this firmware is unknown.
