@@ -240,3 +240,13 @@ fn (mut n Nic) take_tx_response(idx u8, qid u8, payload &u8, plen u32) {
 	if status & tx_status_mask == tx_status_success { n.tx.acked++ } else { n.tx.failed++ }
 	if u32(idx) == n.tx_wait_idx { n.tx_wait_done = true }
 }
+
+pub fn tx_outcome_name(o TxOutcome) &char {
+	return match o {
+		.acked { c'acknowledged' }
+		.failed { c'sent, not acknowledged (the firmware reported a failure)' }
+		.timed_out { c'no answer from the firmware' }
+		.refused { c'not sent' }
+		.fault { c'the card stopped answering' }
+	}
+}

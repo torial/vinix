@@ -32,6 +32,7 @@ __global (
 	card_regs   u64
 	card_pool   dma.Buffer
 	card_nic    Nic
+	card_join_net Network // the network being joined: a global, so it stays off the heap
 	card_image  &fwload.Image = unsafe { nil }
 	// The parsed firmware borrows its bytes from card_image, so the two live and
 	// die together: card_fw is cleared whenever card_image is released. A global
@@ -546,6 +547,126 @@ fn card_remove(mut dev devcore.Device) {
 	acpisync.signal(card_gate)
 }
 
+// ---- Joining ---------------------------------------------------------------------
+
+// The access point's name with anything that is not a plain printable character shown as '?'.
+fn printable_ssid(net &Network, name &u8) {
+	for k in 0 .. int(net.ssid_len) {
+		ch := net.ssid[k]
+		unsafe { name[k] = if ch >= 0x20 && ch < 0x7f { ch } else { u8(`?`) } }
+	}
+}
+
+// What the join's contexts did, step by step with the raw answers (which polarity the time event
+// uses, what the binding and station said), then what the transmit path saw.
+fn report_join(nic &Nic) {
+	j := &nic.join
+	if j.refused != .none {
+		C.kprintf(c'iwm: join REFUSED before anything was sent: %s\n', failure_name(j.refused))
+		return
+	}
+	C.kprintf(c'iwm: join contexts: %llu of 6 step(s) run, %llu refused or unanswered, %s; rate index %llu, binding status %llx (0 is success), station status %llx (1 is success), time event answer %llu byte(s): status %llx id %llx unique %llx colour %llx; %llu time event notification(s), last action %llx status %llx\n',
+		u64(j.steps_run), u64(refused_steps(j.failed_mask)), if j.complete { c'complete' } else { c'NOT complete' },
+		u64(j.tx_ridx), u64(j.binding_status), u64(j.add_sta_status), u64(j.te_len), u64(j.te_status),
+		u64(j.te_id), u64(j.te_unique), u64(j.te_color), u64(j.te_note_count), u64(j.te_note_action),
+		u64(j.te_note_status))
+	for step in u32(1) .. u32(7) {
+		if j.failed_mask & (u32(1) << (step - 1)) != 0 {
+			C.kprintf(c'iwm:   join step %llu (%s) was refused or got no answer\n', u64(step), join_step_name(step))
+		}
+	}
+	if j.first_failed != 0 {
+		C.kprintf(c'iwm:   first problem: step %llu (%s): %s\n', u64(j.first_failed),
+			join_step_name(j.first_failed), failure_name(j.first_failure))
+	}
+}
+
+// The authentication and association exchange: each side's statuses apart, the transmit counters,
+// and what the receive path set aside, so silence can be told from frames that were heard.
+fn report_assoc(nic &Nic, result AssocResult) {
+	a := &nic.assoc
+	t := &nic.tx
+	C.kprintf(c'iwm: association: %s\n', assoc_result_name(result))
+	C.kprintf(c'iwm:   authentication: %llu sent, %llu acknowledged, last: %s; answer %s (algorithm %llu, sequence %llu, status %llu)\n',
+		u64(a.auth_sent), u64(a.auth_acked), if a.auth_sent == 0 { c'not sent' } else { tx_outcome_name(a.auth_tx) },
+		if a.auth_seen { c'received' } else { c'NOT received' }, u64(a.auth_alg), u64(a.auth_seq),
+		u64(a.auth_status))
+	C.kprintf(c'iwm:   association request: %llu sent, %llu acknowledged, last: %s; answer %s (status %llu, capabilities %llx, id field %llx, id %llu)\n',
+		u64(a.assoc_sent), u64(a.assoc_acked), if a.assoc_sent == 0 { c'not sent' } else { tx_outcome_name(a.assoc_tx) },
+		if a.assoc_seen { c'received' } else { c'NOT received' }, u64(a.assoc_status), u64(a.assoc_caps),
+		u64(a.aid_raw), u64(a.aid))
+	if a.drop_seen {
+		C.kprintf(c'iwm:   the access point sent %s, reason %llu\n',
+			if a.drop_kind == fc_deauth { c'a deauthentication' } else { c'a disassociation' }, u64(a.drop_reason))
+	}
+	C.kprintf(c'iwm:   received while waiting: %llu frame(s), %llu too short, %llu flagged bad by the card, %llu not for us, %llu of another kind, %llu malformed answers\n',
+		u64(a.rx_seen), u64(a.rx_short), u64(a.rx_status), u64(a.rx_not_ours), u64(a.rx_other), u64(a.rx_bad))
+	C.kprintf(c'iwm:   transmit: %llu sent, %llu answered (%llu acknowledged, %llu failed), %llu without an answer, %llu refused (state %llu, size %llu, full %llu), %llu stray, %llu malformed; last status %llx, rate %llx, unacknowledged attempts %llu\n',
+		u64(t.sent), u64(t.answered), u64(t.acked), u64(t.failed), u64(t.timed_out),
+		u64(t.refused_state + t.refused_size + t.refused_full), u64(t.refused_state), u64(t.refused_size),
+		u64(t.refused_full), u64(t.stray), u64(t.malformed), u64(t.last_status), u64(t.last_rate),
+		u64(t.last_failure_frame))
+}
+
+// Join the network named in the request (the shared 104-byte layout: SSID length, password length,
+// the name, then the password). An open network gets the real exchange. A secured one gets the
+// REFUSAL TEST: the password is not used, the driver authenticates and associates as an open
+// station, logs what the access point says (it should refuse the association), and answers "not
+// supported". WPA2 is not implemented; this proves the join path against a real access point
+// without claiming a connection. Nothing is attached to the network stack yet.
+fn join_request(arg voidptr) int {
+	mut data := [104]u8{}
+	defer { unsafe { C.memset(&data[0], 0, 104) } } // the password is never kept
+	if !usercopy.copy_from_user(unsafe { &data[0] }, u64(arg), 104) { return -14 }
+	ssid_len := card_nic.frame_word(unsafe { &data[0] }, 0)
+	pass_len := card_nic.frame_word(unsafe { &data[0] }, 4)
+	if ssid_len == 0 || ssid_len > 32 || pass_len > 63 || (pass_len != 0 && pass_len < 8) { return -22 }
+	if !card_up || !card_radio { return -100 }
+	if card_nic.scan.active { return -16 }
+	mut found := -1
+	for i in 0 .. card_nic.scan.count {
+		net := &card_nic.scan.networks[i]
+		if u32(net.ssid_len) != ssid_len { continue }
+		mut same := true
+		for k in 0 .. int(ssid_len) {
+			if net.ssid[k] != data[8 + k] { same = false }
+		}
+		if same && (found < 0 || net.rssi > card_nic.scan.networks[found].rssi) { found = i }
+	}
+	if found < 0 { return -2 }
+	card_join_net = card_nic.scan.networks[found]
+	if card_join_net.secure != (pass_len != 0) { return -22 }
+	refusal_test := card_join_net.secure
+	mut name := [33]u8{}
+	printable_ssid(&card_join_net, &name[0])
+	C.kprintf(c'iwm: join request for "%.*s" on channel %llu (%s)%s\n', i32(card_join_net.ssid_len),
+		&name[0], u64(card_join_net.channel), if card_join_net.secure { c'secured' } else { c'open' },
+		if refusal_test { c': REFUSAL TEST, the password is ignored and the exchange is sent as an open network' } else { c'' })
+	// One join per image start: an earlier join leaves contexts in the firmware that nothing removes.
+	if card_nic.join_active {
+		C.kprintf(c'iwm: an earlier join is still held by the firmware: restarting the card first\n')
+		radio_off()
+		if !bring_up() { return -5 }
+	}
+	_ = card_nic.join_contexts(&card_join_net)
+	report_join(&card_nic)
+	if !card_nic.join.complete { return -5 }
+	result := card_nic.associate(&card_join_net)
+	report_assoc(&card_nic, result)
+	if refusal_test {
+		if result == .associated {
+			C.kprintf(c'iwm: UNEXPECTED: a secured network accepted an association with no key; nothing is attached to it\n')
+		}
+		return -95
+	}
+	return match result {
+		.associated { 0 }
+		.auth_unanswered, .assoc_unanswered, .auth_not_acked, .assoc_not_acked { -110 }
+		.auth_rejected, .assoc_rejected { -13 }
+		else { -5 }
+	}
+}
+
 // ---- /dev/wlan0 -----------------------------------------------------------------
 
 struct WifiNode {
@@ -607,7 +728,7 @@ fn (mut d WifiNode) ioctl(handle voidptr, request u64, arg voidptr) ?int {
 			card_radio = true
 			if !card_up && !bring_up() { result = if card_fw_missing { -2 } else { -5 } }
 		}
-		0x5703 { result = -95 } // joining is not implemented
+		0x5703 { result = join_request(arg) }
 		0x5704 {
 			radio_off()
 			card_radio = false

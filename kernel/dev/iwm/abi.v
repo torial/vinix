@@ -67,7 +67,8 @@ fn wlan_clear(data &u8, bytes u32) {
 // Fill the 256-byte status. Offsets are the shared ABI's; the ones the desktop
 // reads are 0 (state), 4 (error), 8 (chip), 160 (radio), 164 (scanning), 168 (how
 // many networks), 172 (scan error), and 176/200 only for the Qualcomm card. The
-// counters from 184 are this driver's own, for whoever reads them.
+// counters from 184 are this driver's own, for whoever reads them; 212 to 232 describe the last join
+// (steps run, refused-step mask, 0 or 1 + the association result, the two statuses, the id).
 pub fn (n &Nic) pack_wlan_status(v WlanView, data &u8) {
 	wlan_clear(data, wlan_status_bytes)
 	store_word(data, 0, n.wlan_state(v))
@@ -87,6 +88,14 @@ pub fn (n &Nic) pack_wlan_status(v WlanView, data &u8) {
 	store_word(data, 196, n.scan_idle_frames)
 	store_word(data, 200, 0)
 	store_word(data, 208, u32(n.failure))
+	// The last join, as this driver's own counters (the desktop reads none of them). A status
+	// that was never received is 0xffffffff, never 0: a refusal status of 0 means "accepted".
+	store_word(data, 212, n.join.steps_run)
+	store_word(data, 216, n.join.failed_mask)
+	store_word(data, 220, n.assoc_code())
+	store_word(data, 224, if n.assoc.auth_seen { u32(n.assoc.auth_status) } else { u32(0xffffffff) })
+	store_word(data, 228, if n.assoc.assoc_seen { u32(n.assoc.assoc_status) } else { u32(0xffffffff) })
+	store_word(data, 232, u32(n.assoc.aid))
 }
 
 // Could the desktop take this network?
@@ -132,4 +141,11 @@ pub fn (n &Nic) pack_wlan_networks(data &u8) {
 		written++
 	}
 	store_word(data, 4, written)
+}
+
+// 0 when no exchange has been tried since the image started; otherwise 1 + the result, so
+// "associated" (the first result) is 1 and a refusal is never mistaken for "nothing tried".
+fn (n &Nic) assoc_code() u32 {
+	if !n.assoc.attempted { return 0 }
+	return 1 + u32(n.assoc.result)
 }

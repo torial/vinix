@@ -1060,3 +1060,32 @@ separately.
 
 Prediction for the secured network `Torial` (open-system authentication, association without an RSN element): authentication
 status 0, association refused with a non-zero status (or the access point never answers). Either way the report names which.
+
+### Join from `/dev/wlan0` and Settings (2026-12-06; branch `vaio-join`; not run on silicon)
+
+- **ioctl 0x5703** (`join_request` in `platform_amd64.v`) takes the shared 104-byte request (SSID length, password length, SSID,
+  password). It finds the strongest scanned network with that name, copies it to a global (off the heap), and:
+  1. restarts the card first if an earlier join is still held (`join_active`: the firmware keeps the contexts and nothing removes
+     them), which costs a full bring-up including a scan;
+  2. runs `join_contexts` and prints one log line per refused step with the raw answers (`report_join`);
+  3. runs `associate` and prints each side's statuses apart, the transmit counters and what the receive path set aside
+     (`report_assoc`).
+  Answers: 0 for an open network that associated; -110 when nothing was acknowledged or answered; -13 when the access point
+  refused; -5 for anything else; -22 for a request whose password does not match the network's security; -2 if the name is not in the
+  scan table; -100 radio off or card down; -16 scan running; -95 for the refusal test (below).
+- **Refusal test (secured networks).** WPA2 is not implemented. A secured network joined with a password is sent the same open-system
+  authentication and an association request without an RSN element; the password is ignored (and the request buffer wiped). The
+  expected outcome is a refusal, logged by status; the ioctl answers -95 whatever happened, and logs `UNEXPECTED` if the access
+  point accepted. Nothing is ever attached to the network stack by this path. Remove the mode when M5 lands.
+- **Status.** Offsets 212 to 232 of the 256-byte status carry the last join: steps run, refused-step mask, 0 or 1 + the association
+  result, the authentication status, the association status (0xffffffff when no answer was received, so a status of 0, which
+  means "accepted", is never invented), and the association id. The desktop reads none of them; they are for whoever reads the
+  device.
+- **Settings.** For an Intel 7260 the desktop now offers Join on every listed network: an open one joins directly, a secured one
+  asks for a password first (the refusal test). The adapter label "Intel Wireless-N 7260 (2.4 GHz)" was already in the source; the
+  test ISO has to be built with the desktop rebuilt for it to show (check the Settings binary for the string).
+  A refused join shows the generic "Could not connect to this network."; there is no IP interface yet, so a successful open
+  join shows nothing in the tray: the proof is in `/proc/bootlog` and the status words.
+- **Not yet.** MAC context MODIFY with the id after association, `LQ_CMD`, the data path (receive into the network stack, transmit
+  from it), carrier and DHCP. The first hardware run therefore tests the join chain, the transmit path and the association exchange,
+  and nothing beyond.

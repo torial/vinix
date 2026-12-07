@@ -254,3 +254,36 @@ fn test_a_stray_answer_of_the_wrong_kind_does_not_overwrite_the_real_one() {
 	assert rig.nic.assoc.rx_other >= 1
 	clean(rig)
 }
+
+fn status_words(rig &Rig) []u32 {
+	mut data := [wlan_status_bytes]u8{}
+	rig.nic.pack_wlan_status(WlanView{ radio: true }, unsafe { &data[0] })
+	mut out := []u32{}
+	for at in [212, 216, 220, 224, 228, 232] { out << w32(data[..], at) }
+	return out
+}
+
+fn test_the_status_says_what_the_last_join_did_and_never_a_zero_for_unseen() {
+	// Nothing tried: no statuses (0xffffffff), not 0, which would read as "accepted".
+	mut rig, net := ap_rig()
+	mut st := status_words(rig)
+	assert st[2] == 0 && st[3] == 0xffffffff && st[4] == 0xffffffff && st[5] == 0
+	assert st[0] == 6 && st[1] == 0 // the six join steps ran, none refused
+	// Rejected association: its status, the accepted authentication's status, and a code that is
+	// not "nothing tried" (1 + assoc_rejected).
+	rig.card.ap_assoc_status = 17
+	assert try_assoc(rig, &net) == .assoc_rejected
+	st = status_words(rig)
+	assert st[2] == 1 + u32(AssocResult.assoc_rejected) && st[3] == 0 && st[4] == 17 && st[5] == 0
+	// Accepted.
+	mut rig2, net2 := ap_rig()
+	assert try_assoc(rig2, &net2) == .associated
+	st = status_words(rig2)
+	assert st[2] == 1 && st[3] == 0 && st[4] == 0 && st[5] == 5
+	// An authentication nobody answers: neither status was seen.
+	mut rig3, net3 := ap_rig()
+	rig3.card.ap_auth_silent = true
+	assert try_assoc(rig3, &net3) == .auth_unanswered
+	st = status_words(rig3)
+	assert st[2] == 1 + u32(AssocResult.auth_unanswered) && st[3] == 0xffffffff && st[4] == 0xffffffff
+}
