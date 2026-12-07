@@ -130,6 +130,30 @@ mut:
 	tx_resp_twice   bool
 	tx_resp_wrong_queue bool
 	tx_resp_origin_bit  bool // dress the answer with the firmware-origin bit
+	// M4 association: an access point that answers management frames.
+	ap_on            bool
+	ap_bssid         []u8
+	ap_ssid          []u8
+	ap_rates         []u8 // the supported rates it expects back, in order
+	ap_auth_status   u16
+	ap_assoc_status  u16
+	ap_aid           u16 = 0xc005
+	ap_auth_alg      u16
+	ap_auth_seq      u16 = 2
+	ap_auth_silent   bool
+	ap_assoc_silent  bool
+	ap_deauth_after_auth bool
+	ap_to_other      bool // its answers are addressed to another station
+	ap_from_other    bool // its answers carry another access point's address
+	ap_auth_skip     int  // authentication requests it ignores before it starts answering
+	ap_stray_after_assoc bool // a stray authentication answer follows the association answer
+	ap_bad_crc       bool
+	ap_authed        bool
+	ap_auth_count    int
+	ap_assoc_count   int
+	ap_ignored       int
+	ap_ignored_why   []string
+	ap_sent          [][]u8
 	// The radio: frames heard during a scan, in the order they arrive. They are
 	// held until the host has posted receive buffers, as the card's FIFO would.
 	air             []AirFrame
@@ -1073,6 +1097,7 @@ fn (mut c FakeCard) take_tx(q u32, idx u32, tfd u64, table u64) {
 	}
 	c.tx_frames << frame
 	c.tx_cmds << tx
+	if c.tx_status == 1 { c.ap_hear(frame) } // an unacknowledged frame was not heard
 	if c.tx_no_answer { return }
 	mut p := []u8{len: 44}
 	p[0] = if c.tx_two_frames { u8(2) } else { u8(1) }
@@ -1087,3 +1112,135 @@ fn (mut c FakeCard) take_tx(q u32, idx u32, tfd u64, table u64) {
 	if c.tx_resp_twice { c.deliver(0x1c, 0, u8(idx), rq, p) }
 }
 
+
+// ---- an access point that answers the host's management frames -------------------------
+//
+// The checks are typed from the standard's frame layouts, not from the driver's builders: the
+// addresses, the body of an authentication request, and the elements of an association request
+// (SSID first, then the supported rates, in the order the access point advertised them). A frame
+// that fails one is ignored the way a real access point ignores it, and the reason is kept in
+// `ap_ignored_why`. What the real access point does with the same frame is not established.
+fn (mut c FakeCard) ap_hear(frame []u8) {
+	if !c.ap_on { return }
+	if frame.len < 26 {
+		c.ap_ignore('${frame.len} bytes')
+		return
+	}
+	if frame[0] & 0x0f != 0 {
+		c.ap_ignore('not a management frame: ${frame[0]:x}')
+		return
+	}
+	for i in 0 .. 6 {
+		if frame[4 + i] != c.ap_bssid[i] || frame[16 + i] != c.ap_bssid[i] {
+			c.ap_ignore('addressed to another access point')
+			return
+		}
+		if frame[10 + i] != model_mac[i] {
+			c.ap_ignore('sent from another station')
+			return
+		}
+	}
+	kind := frame[0] & 0xfc
+	if kind == 0xb0 {
+		c.ap_auth_count++
+		if frame.len != 30 || w16(frame, 24) != 0 || w16(frame, 26) != 1 || w16(frame, 28) != 0 {
+			c.ap_ignore('authentication request body: ${frame[24..]}')
+			return
+		}
+		if c.ap_auth_skip > 0 {
+			c.ap_auth_skip--
+			return
+		}
+		if c.ap_auth_silent { return }
+		c.ap_authed = c.ap_auth_status == 0
+		mut body := []u8{len: 6}
+		put16(body.data, 0, c.ap_auth_alg)
+		put16(body.data, 2, c.ap_auth_seq)
+		put16(body.data, 4, c.ap_auth_status)
+		c.ap_send(0xb0, body)
+		if c.ap_deauth_after_auth { c.ap_send(0xc0, [u8(3), 0]) }
+	} else if kind == 0x00 {
+		c.ap_assoc_count++
+		if !c.ap_authed {
+			c.ap_send(0xc0, [u8(6), 0]) // reason 6: a class 2 frame from a station that is not authenticated
+			return
+		}
+		if frame.len < 30 {
+			c.ap_ignore('association request of ${frame.len} bytes')
+			return
+		}
+		cap := w16(frame, 24)
+		if cap & ~u32(0x0011) != 0 || cap & 1 == 0 {
+			c.ap_ignore('capabilities ${cap:x}')
+			return
+		}
+		mut at := 28
+		if frame[at] != 0 || at + 2 + int(frame[at + 1]) > frame.len || frame[at + 1] != c.ap_ssid.len {
+			c.ap_ignore('SSID element: ${frame[28..]}')
+			return
+		}
+		for i in 0 .. c.ap_ssid.len {
+			if frame[at + 2 + i] != c.ap_ssid[i] {
+				c.ap_ignore('SSID differs')
+				return
+			}
+		}
+		at += 2 + c.ap_ssid.len
+		mut rates := []u8{}
+		mut first := true
+		for at + 2 <= frame.len {
+			id := frame[at]
+			n := int(frame[at + 1])
+			if at + 2 + n > frame.len {
+				c.ap_ignore('element ${id} overruns the frame')
+				return
+			}
+			if (first && id != 1) || (!first && id != 50) {
+				c.ap_ignore('rates element ${id} out of order')
+				return
+			}
+			if n == 0 || n > 8 {
+				c.ap_ignore('rates element of ${n}')
+				return
+			}
+			for i in 0 .. n { rates << frame[at + 2 + i] }
+			first = false
+			at += 2 + n
+		}
+		if rates != c.ap_rates {
+			c.ap_ignore('rates ${rates} want ${c.ap_rates}')
+			return
+		}
+		if c.ap_assoc_silent { return }
+		mut body := []u8{len: 6}
+		put16(body.data, 0, 0x0001)
+		put16(body.data, 2, c.ap_assoc_status)
+		put16(body.data, 4, c.ap_aid)
+		c.ap_send(0x10, body)
+		if c.ap_stray_after_assoc { c.ap_send(0xb0, [u8(0), 0, 2, 0, 0, 0]) }
+	} else {
+		c.ap_ignore('management subtype ${kind:x}')
+	}
+}
+
+// One frame from the access point to the host, as the card would hand it over: the PHY
+// notification, then the frame with its status word.
+fn (mut c FakeCard) ap_send(kind u8, body []u8) {
+	mut f := []u8{len: 24}
+	f[0] = kind
+	for i in 0 .. 6 {
+		f[4 + i] = if c.ap_to_other { u8(0x66) } else { model_mac[i] }
+		f[10 + i] = c.ap_bssid[i] ^ (if c.ap_from_other && i == 5 { u8(0xff) } else { u8(0) })
+		f[16 + i] = c.ap_bssid[i] ^ (if c.ap_from_other && i == 5 { u8(0xff) } else { u8(0) })
+	}
+	f << body
+	c.ap_sent << f
+	a := AirFrame{ channel: 6, energy: 50, frame: f, status: if c.ap_bad_crc { u32(2) } else { u32(3) } }
+	c.queue_notification(notif_rx_phy, c.phy_payload(a))
+	c.queue_notification(notif_rx_mpdu, c.mpdu_payload(a))
+}
+
+fn (mut c FakeCard) ap_ignore(why string) {
+	c.ap_ignored++
+	c.ap_ignored_why << why
+}

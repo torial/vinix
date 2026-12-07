@@ -250,6 +250,7 @@ pub fn (mut n Nic) join_contexts(net &Network) bool {
 		return n.join_refuse(.join_target_invalid)
 	}
 	n.join = JoinReport{}
+	n.join.bssid = net.bssid
 	ridx := min_basic_ridx(net)
 	n.join.tx_ridx = u32(ridx)
 	n.tx_rate_n_flags = tx_rate_n_flags(ridx, n.tx_antennas())

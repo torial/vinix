@@ -198,3 +198,23 @@ fn joined_rig() (&Rig, int) {
 	assert rig.nic.join_contexts(&net), '${rig.nic.failure} ${rig.nic.join}'
 	return rig, before
 }
+
+// The access point `ap_net` describes, switched on in the model: its address, name and rates.
+fn start_ap(mut rig Rig, net &Network) {
+	rig.card.ap_on = true
+	rig.card.ap_bssid = []u8{len: 6}
+	for i in 0 .. 6 { rig.card.ap_bssid[i] = net.bssid[i] }
+	rig.card.ap_ssid = []u8{len: int(net.ssid_len)}
+	for i in 0 .. int(net.ssid_len) { rig.card.ap_ssid[i] = net.ssid[i] }
+	rig.card.ap_rates = []u8{len: int(net.rate_count)}
+	for i in 0 .. int(net.rate_count) { rig.card.ap_rates[i] = net.rates[i] }
+}
+
+// A joined rig with that access point on the air.
+fn ap_rig() (&Rig, Network) {
+	mut rig := configured_rig()
+	net := ap_net(6, 7, typical_rates, 100)
+	assert rig.nic.join_contexts(&net), '${rig.nic.failure} ${rig.nic.join}'
+	start_ap(mut rig, &net)
+	return rig, net
+}

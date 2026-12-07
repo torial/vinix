@@ -191,6 +191,7 @@ pub mut:
 	cfg            ConfigReport
 	join           JoinReport
 	join_active    bool // a MAC context (and what hangs on it) may exist in the firmware
+	assoc          AssocReport
 	// M4 transmit: the next slot of station queue 5, the slots still waiting for their answer
 	// (bit per slot), the slot the caller is waiting on, and the rate every frame is sent at.
 	tx                  TxReport

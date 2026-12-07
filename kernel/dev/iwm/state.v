@@ -132,6 +132,7 @@ pub mut:
 	te_unique      u32
 	te_color       u32
 	complete       bool // steps 1 to 5 all succeeded: the firmware has a station for the access point
+	bssid          [6]u8 // the access point the contexts were made for; association must name the same one
 	tx_ridx        u32  // the rate index every frame is sent at (the access point's lowest basic rate)
 	// Time event notifications the firmware sent on its own: how many, and the latest action and
 	// status words, raw (the reference does not say which values mean "started" and "ended").

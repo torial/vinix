@@ -1025,3 +1025,38 @@ Not in this step: authentication and association frames and parsing the answers,
 Prediction for the secured network `Torial` (open-system auth then association): authentication status 0 (many access points
 answer even when they would refuse the association), association refused with a non-zero status. The two statuses must be logged
 separately.
+
+### Authentication and association: implemented against the model (2026-12-06; branch `vaio-join`; not run on silicon)
+
+`kernel/dev/iwm/connect.v`, `tests/iwm/connect_test.v` (19 tests), 25 mutants tagged `(assoc)`, all killed.
+
+- **Entry point.** `Nic.associate(net) AssocResult`, called after `join_contexts`. Refused (`refused_state`, nothing sent) unless the
+  join completed, `net` is the access point the contexts were made for (`join.bssid`), and no exchange has run since the image was
+  started. A refusal by the access point is a result, not a card fault; only a card that stops answering is `fault`.
+- **Frames.** Open-system authentication request (algorithm 0, sequence 1, status 0; 30 bytes), then an association request:
+  capabilities, listen interval 10, SSID element, supported rates (element 1, up to 8) and extended rates (element 50). The rates
+  are the ones heard in the beacon, as the access point listed them. Capabilities are ESS always plus the privacy bit as
+  advertised; short preamble and short slot are not claimed (the MAC context is long preamble, long slot). No HT. The first
+  version of the builder took its capabilities only from the beacon, which would have left ESS off for a network whose scan entry
+  had no capabilities; the model's access point refused it, which is how it was found.
+- **Answers.** Received management frames are read only while an exchange waits (`assoc.waiting` holds the awaited frame
+  control). A frame counts as an answer only if it is addressed to this station, sent by and for the joined BSSID, passed the card's CRC
+  and overrun flags, is of the awaited kind, and (for authentication) is algorithm 0, sequence 2. Everything else is counted by
+  reason (`rx_not_ours`, `rx_status`, `rx_short`, `rx_other`, `rx_bad`), so silence can be told from frames that were heard and set
+  aside. A deauthentication or disassociation from the access point while waiting ends the exchange with its reason.
+- **Retries.** Three requests of each kind, each waiting up to 300 ms after the card reports the frame sent and acknowledged. A request
+  the card reports unacknowledged is sent again without waiting. `AssocResult` separates "never acknowledged" (`*_not_acked`: the
+  access point did not hear us) from "acknowledged, no answer" (`*_unanswered`) from "answered with a refusal" (`*_rejected`).
+- **Statuses are logged apart**: `auth_status` and `assoc_status` are separate fields, kept raw, as are the answer's algorithm and
+  sequence, the capabilities, and the raw association-id field (the top two bits of the id field are always set on the air; the id
+  is the low 14 bits and must be 1..2007).
+- **Model.** The fake card now carries an access point (`ap_*` fields in `fake_card.v`; `start_ap`, `ap_rig` in `fixture.v`) that
+  checks addresses and bodies from the standard's layout and answers through the same receive path as a scan. Attack knobs:
+  refusal statuses, silence, a lost request, a deauthentication, answers for another station or from another access point,
+  damaged frames, a wrong algorithm or sequence, impossible ids, and a stray authentication answer behind the association answer.
+- **Not in this step.** The station update after association (MAC context MODIFY with the association id), `LQ_CMD`, quotas, the data
+  path, the platform ioctl and Settings. Open question carried to the first run: whether the firmware delivers unicast management
+  frames to the host with the MAC filter set as the join sets it (`rx_seen` stays 0 if it does not).
+
+Prediction for the secured network `Torial` (open-system authentication, association without an RSN element): authentication
+status 0, association refused with a non-zero status (or the access point never answers). Either way the report names which.

@@ -104,6 +104,7 @@ pub fn (mut n Nic) configure_regular() bool {
 	// A freshly booted image holds no contexts, whatever the last one did.
 	n.join = JoinReport{}
 	n.join_active = false
+	n.assoc = AssocReport{}
 	n.tx = TxReport{}
 	n.tx_cur = 0
 	n.tx_busy = 0
