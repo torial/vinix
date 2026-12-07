@@ -47,6 +47,11 @@ pub mut:
 	rsn             [96]u8
 	rsn_len         u8
 	heard           u32 // frames from this address, kept so repeats are visible
+	// The access point's supported rates (elements 1 and 50, bytes as sent: the
+	// top bit marks a basic rate). An association request has to list them, and
+	// an access point usually refuses one that does not. Sixteen is the cap.
+	rates      [16]u8
+	rate_count u8
 }
 
 // What a scan did, kept as counters so a log can say where frames went.

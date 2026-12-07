@@ -895,3 +895,56 @@ fn test_channel_numbers_outside_2ghz_go_to_the_catch_all_slot() {
 	assert chan_slot(0) == 0 && chan_slot(1) == 1 && chan_slot(14) == 14
 	assert chan_slot(15) == 0 && chan_slot(36) == 0 && chan_slot(65535) == 0
 }
+
+// ---- supported rates (M4: the association request has to list them) --------------
+
+fn test_the_supported_and_extended_rates_are_kept_in_the_order_sent() {
+	mut f := header36(bss(1), 8)
+	f << [u8(0), 2, 0x61, 0x62]
+	f << [u8(1), 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24]
+	f << [u8(3), 1, 6]
+	f << [u8(50), 4, 0x30, 0x48, 0x60, 0x6c]
+	rig := scan_with([aframe(6, f)])
+	n := rig.nic.scan.networks[rig.nic.find_net(1)]
+	assert n.rate_count == 12
+	want := [u8(0x82), 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6c]
+	for i, w in want { assert n.rates[i] == w, 'rate ${i}: ${n.rates[i]:02x} is not ${w:02x}' }
+}
+
+fn test_rates_beyond_sixteen_are_dropped_not_written_past_the_array() {
+	mut f := header36(bss(1), 8)
+	f << [u8(1), 8, 1, 2, 3, 4, 5, 6, 7, 8]
+	f << [u8(50), 12, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+	f << [u8(3), 1, 6]
+	mut g := header36(bss(2), 8)
+	g << [u8(50), 40] // an absurd extended-rates element: 40 bytes
+	for i in 0 .. 40 { g << u8(0x40 + i) }
+	g << [u8(3), 1, 6]
+	rig := scan_with([aframe(6, f), aframe(6, g)])
+	a := rig.nic.scan.networks[rig.nic.find_net(1)]
+	assert a.rate_count == 16
+	assert a.rates[15] == 16
+	b := rig.nic.scan.networks[rig.nic.find_net(2)]
+	assert b.rate_count == 16 && b.rates[0] == 0x40 && b.rates[15] == 0x4f
+	// The neighbour entry is intact: nothing was written past the array.
+	assert a.rates[0] == 1 && rig.nic.scan.count == 2
+}
+
+fn test_a_beacon_without_rates_reports_none_and_a_later_one_does_not_erase_them() {
+	bare := header36(bss(1), 8) // no elements at all but the DS one
+	mut with_ds := bare.clone()
+	with_ds << [u8(3), 1, 6]
+	first := aframe(6, beacon_frame(bss(1), 'ap'.bytes(), 6, false, 5)) // carries four rates
+	second := aframe(6, with_ds) // the same address, no rates element
+	only_bare := aframe(6, blank_with_ds(bss(2)))
+	rig := scan_with([first, second, only_bare])
+	a := rig.nic.scan.networks[rig.nic.find_net(1)]
+	assert a.rate_count == 4 && a.rates[0] == 0x82 && a.heard == 2
+	assert rig.nic.scan.networks[rig.nic.find_net(2)].rate_count == 0
+}
+
+fn blank_with_ds(bssid []u8) []u8 {
+	mut f := header36(bssid, 8)
+	f << [u8(3), 1, 6]
+	return f
+}

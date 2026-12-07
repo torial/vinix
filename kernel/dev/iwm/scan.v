@@ -280,6 +280,13 @@ fn (mut n Nic) take_beacon(frame &u8, length u32, phy_channel u16, rssi i16) {
 			3 {
 				if size == 1 { ds_channel = u16(unsafe { frame[at] }) }
 			}
+			1, 50 { // supported rates, then extended supported rates
+				for i in u32(0) .. size {
+					if found.rate_count >= 16 { break }
+					found.rates[found.rate_count] = unsafe { frame[at + i] }
+					found.rate_count++
+				}
+			}
 			48 {
 				if size + 2 <= 96 {
 					found.rsn[0] = 48
@@ -315,6 +322,10 @@ fn (mut n Nic) take_beacon(frame &u8, length u32, phy_channel u16, rssi i16) {
 			if found.ssid_len == 0 && old.ssid_len != 0 {
 				found.ssid = old.ssid
 				found.ssid_len = old.ssid_len
+			}
+			if found.rate_count == 0 && old.rate_count != 0 {
+				found.rates = old.rates
+				found.rate_count = old.rate_count
 			}
 			if old.rssi > found.rssi { found.rssi = old.rssi }
 			found.heard = old.heard + 1

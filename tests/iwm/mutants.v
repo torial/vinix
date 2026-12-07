@@ -84,6 +84,10 @@ const mutants = [
 	Mutant{'a blocked radio is never noticed (review)', 'cmd.v', 'n.radio_blocked = !n.radio_enabled', 'n.radio_blocked = false'},
 	Mutant{'a blocked radio still reads as booting (review)', 'abi.v', 'if !v.radio || n.radio_blocked {', 'if !v.radio {'},
 	Mutant{'a blocked radio still reads as on (review)', 'abi.v', 'if v.radio && !n.radio_blocked {', 'if v.radio {'},
+	Mutant{'the supported rates are never captured', 'scan.v', '1, 50 { // supported rates, then extended supported rates', '200 { // supported rates, then extended supported rates'},
+	Mutant{'the extended supported rates element is ignored', 'scan.v', '1, 50 { // supported rates', '1 { // supported rates'},
+	Mutant{'the rate list is not capped at sixteen', 'scan.v', '\t\t\t\t\tif found.rate_count >= 16 { break }\n', ''},
+	Mutant{'a later beacon without rates erases the rates already learnt', 'scan.v', 'if found.rate_count == 0 && old.rate_count != 0 {', 'if false {'},
 ]
 
 fn run_suite(root string, work string, mutate Mutant) (int, string) {
