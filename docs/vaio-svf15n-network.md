@@ -899,3 +899,28 @@ differs for this command or the v1 layout is expected. The first hardware run se
 logs the raw answer; a refusal there is information about this, not a driver bug to hide.
 `DW_BC_TABLE` also means the scheduler's byte-count table may use a different entry format than the
 command queue's; the TX queue work must read how `update_sched` writes it before reusing it.
+
+### M4 TX queue design (2026-12-06; not implemented)
+
+What exists: the command queue (id 0) has a 256-entry TFD ring, a 512-byte slot per entry, the scheduler's byte-count
+table (`update_sched`, which already honours `DW_BC_TABLE`) and a doorbell write (`hbus_targ_wrptr`). The auxiliary
+queue (id 1) already has its own ring and its base address (`fh_mem_cbbc_queue`) programmed before the firmware starts
+(`boot.v:96-97`), then enabled with `SCD_QUEUE_CFG`. It has never carried a frame.
+
+Plan, following that pattern:
+- A third ring, queue 4 (the DQA "BSS client" queue, which carries management and data for a station), allocated
+  from the pool with its base programmed in `boot.v` next to the auxiliary queue's, and enabled after the configuration
+  steps by `SCD_QUEUE_CFG` as the auxiliary queue is. The station entry's `tfd_queue_msk` names it.
+- Frame slots: one TX command header + 802.11 frame per in-flight frame. The hardware ring is 256 entries and wraps at 256,
+  but at most 32 frames are in flight (slot = index mod 32), so the pool grows by about 70 KB, not 512 KB.
+  `pool_bytes_needed` is 2 MiB and the receive buffers use most of it: it is raised, and the carve order is
+  checked by a test that fails when the pool runs out rather than by a `.out_of_memory` on the Vaio.
+- A TX queue has to be written to the model before it is written to the driver, and the model has to refuse what the
+  card would refuse (a frame for a station that does not exist, a queue the scheduler was never told about, a doorbell
+  past the ring), so a passing test says something.
+- Reclaim: the TX response notification carries the frame's status (success, retries, the failure reason). It frees the slot and
+  is logged for every management frame.
+
+Risk to the proven bring-up: allocating the ring and writing its base is the only part that runs before a join. It is
+a small, boot-time change, and the bring-up log (`card up in ... ms`) is the check that it did not disturb anything. If
+that line changes or disappears, this part is reverted before anything else is looked at.
