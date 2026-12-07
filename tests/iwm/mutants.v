@@ -129,7 +129,7 @@ const mutants = [
 	Mutant{'a time event notification is dropped (tx)', 'cmd.v', '\t\t\tn.take_time_event(payload, plen)\n', ''},
 	Mutant{'a data frame carries the management TID (tx)', 'tx.v', 'cmd[51] = tid_non_qos', 'cmd[51] = tx_tid_mgmt'},
 	Mutant{'the frame is sent at no rate (tx)', 'tx.v', 'store_word(cmd, 12, n.tx_rate_n_flags)', 'store_word(cmd, 12, 0)'},
-	Mutant{'a timed-out frame frees its slot (tx)', 'tx.v', 'n.tx.timed_out++\n\t\treturn .timed_out', 'n.tx.timed_out++\n\t\tn.tx_busy &= ~(u32(1) << slot)\n\t\treturn .timed_out'},
+	Mutant{'a timed-out frame frees its slot (tx)', 'tx.v', 'n.tx.timed_out++\n\t\treturn .timed_out', 'n.tx.timed_out++\n\t\tn.tx_busy &= ~(u32(1) << ((n.tx_cur - 1) & u32(tx_frame_slots - 1)))\n\t\treturn .timed_out'},
 	Mutant{'transmit answers are treated as command answers (tx)', 'cmd.v', 'notif_tx_resp {\n\t\t\t// The answer', '0x7f {\n\t\t\t// The answer'},
 	Mutant{'the request does not say it is a station of an infrastructure network (assoc)', 'connect.v', 'store_half(out, 24, cap_ess | (net.capabilities & cap_privacy))', 'store_half(out, 24, net.capabilities & cap_privacy)'},
 	Mutant{'the request claims every capability the beacon advertised (assoc)', 'connect.v', 'store_half(out, 24, cap_ess | (net.capabilities & cap_privacy))', 'store_half(out, 24, net.capabilities)'},
