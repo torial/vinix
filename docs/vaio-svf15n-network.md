@@ -857,7 +857,7 @@ From OpenBSD `if_iwmreg.h` / `if_iwm.c` (all little-endian, packed). Lengths are
 | Command | Code | Layout | Bytes |
 |---|---|---|---|
 | `MAC_CONTEXT_CMD` | 0x28 | id_and_color, action, mac_type(5 = BSS station), tsf_id(0), node_addr[6]+2, bssid[6]+2, cck_rates, ofdm_rates, protection_flags, cck_short_preamble, short_slot, filter_flags, qos_flags, ac[5]{cw_min u16, cw_max u16, aifsn u8, fifos u8, txop u16}, then the station block {is_assoc, dtim_time, dtim_tsf u64, bi, bi_reciprocal, dtim_interval, dtim_reciprocal, listen_interval, assoc_id, assoc_beacon_arrive_time} in a 48-byte union | 148 |
-| `BINDING_CONTEXT_CMD` | 0x2b | id_and_color, action, macs[3], phy, lmac_id (v2; v1 has no lmac_id) | 28 (v1: 24) |
+| `BINDING_CONTEXT_CMD` | 0x2b | id_and_color, action, macs[3], phy (v1, no lmac_id: this image reports binding v1 and lacks the BINDING_CDB capability) | 24 |
 | `TIME_EVENT_CMD` | 0x29 | id_and_color, action, id(0 = BSS station aggressive assoc), apply_time, max_delay, depends_on, interval, duration, repeat u8, max_frags u8, policy u16; answer {status, id, unique_id, id_and_color} | 36 |
 | `PHY_CONTEXT_CMD` | 0x08 | as the three contexts already sent (action 2 = modify to change the channel) | existing |
 | `ADD_STA` | 0x18 | v7 as for the auxiliary station, with the station's id, MAC, tid_disable_tx and the BSS client queue in tfd_queue_msk | 44 |
@@ -875,3 +875,27 @@ Uncertainties that hardware or the firmware's own TLV flags must settle, not gue
   treats `status == 0` as success. Log the raw word and accept neither silently until a run shows it.
 - Quotas (`TIME_QUOTA_CMD`) are set by the reference after association; whether a lone station needs them
   on this firmware is unknown.
+
+### What the real 7260 image says about itself (read from `iwlwifi-7260-17.ucode` with the parser, 2026-12-06)
+
+Printed by `test_real_7260_image` when `VINIX_IWM_UCODE` is set (V hides the output of a passing test;
+run the test file with `-stats` to see it).
+
+- Flags word `0x59fb4b7f`: PAN, NEWSCAN, MFP, P2P, **DW_BC_TABLE** (bit 4), UAPSD (24) and others;
+  not BCAST_FILTERING (29), not NO_BASIC_SSID (12).
+- API bitmap bytes `fb fc 9a 0d`: WIDE_CMD_HDR (14), NEW_VERSION (20), EXT_SCAN_PRIORITY (24),
+  TX_POWER_CHAIN (27) set; WIFI_MCC_UPDATE (9) and STA_TYPE (30) clear (consistent with "no LAR").
+- Capability bitmap bytes `10 10 05 01`: DQA_SUPPORT (12) and HOTSPOT_SUPPORT (18) set;
+  BINDING_CDB_SUPPORT (39), DYNAMIC_QUOTA (44), UMAC_SCAN (2), LAR (1) clear.
+- Command versions (group 0, command code in hex = version), 26 entries, the ones M4 uses:
+  `0x08` PHY_CONTEXT v1, `0x18` ADD_STA v7, `0x28` MAC_CONTEXT v1, `0x29` TIME_EVENT v1,
+  `0x2b` BINDING v1, `0x4e` LQ v1, `0x19` v2. TX_CMD (0x1c) has no entry.
+  ADD_STA v7 matches what the auxiliary station already sends successfully, so the numbers in this
+  list are the same numbers as the reference's `..._API_S_VER_n` comments.
+
+Open: TIME_EVENT is listed as v1 here, while the reference's command struct is commented
+`MAC_TIME_EVENT_CMD_API_S_VER_2` (and OpenBSD uses it with this very firmware). Either the list's numbering
+differs for this command or the v1 layout is expected. The first hardware run sends the reference's layout and
+logs the raw answer; a refusal there is information about this, not a driver bug to hide.
+`DW_BC_TABLE` also means the scheduler's byte-count table may use a different entry format than the
+command queue's; the TX queue work must read how `update_sched` writes it before reusing it.

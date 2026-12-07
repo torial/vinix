@@ -170,6 +170,19 @@ fn test_real_7260_image() {
 		'regular ${fw.images[0].count} sections / ${fw.images[0].bytes} bytes, init ${fw.images[1].count} / ${fw.images[1].bytes}, ' +
 		'flags ${fw.flags:08x}, phy_sku ${fw.phy_sku:08x}, scan channels ${fw.scan_channels}, paging ${fw.paging_bytes}, ' +
 		'cmd versions ${fw.cmd_version_len}, skipped TLVs ${fw.skipped_tlvs}')
+	mut api_hex := ''
+	mut capa_hex := ''
+	for i in 0 .. 16 {
+		api_hex += '${fw.api[i]:02x}'
+		capa_hex += '${fw.capa[i]:02x}'
+	}
+	eprintln('real image: api bitmap (byte 0 first) ${api_hex}, capability bitmap ${capa_hex}')
+	mut versions := ''
+	for i in 0 .. fw.cmd_version_len {
+		v := fw.cmd_versions[i]
+		versions += ' g${v.group:02x}/c${v.cmd:02x}=v${v.cmd_ver}/n${v.notif_ver}'
+	}
+	eprintln('real image: command versions (group/cmd = command version/notification version):${versions}')
 	// Expected values come from a separate TLV dump of this exact file
 	// (iwlwifi-7260-17.ucode, 1049340 bytes, 17.0xbfb58538), made with a
 	// different program, not from this parser.
