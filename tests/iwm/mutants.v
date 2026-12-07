@@ -46,7 +46,9 @@ const mutants = [
 	Mutant{'a scan before configuration is allowed', 'scan.v', 'if n.stage != .configured && n.stage != .scanned { return n.fail(.response_malformed) }', ''},
 	Mutant{'the scan deadline is counted in polls, not read from the clock', 'scan.v', 'if now >= n.scan.deadline_ns {', 'n.scan.elapsed_ms++\n\tif n.scan.elapsed_ms >= u32(scan_deadline_ms) {'},
 	Mutant{'the poll sends the scan abort itself (it runs where nothing may sleep)', 'scan.v', 'n.scan.expired = true\n\t\treturn false', 'n.scan.expired = true\n\t\t_ = n.send_cmd(cmd_scan_abort, unsafe { nil }, 0)\n\t\treturn false'},
-	Mutant{'scan frames while no scan runs reach the network table', 'cmd.v', 'if n.scan.active { n.scan_mpdu(payload, plen) } else { n.scan_idle_frames++ }', 'n.scan_mpdu(payload, plen)'},
+	Mutant{'scan frames while no scan runs reach the network table', 'cmd.v', 'notif_rx_mpdu {
+			if n.scan.active {', 'notif_rx_mpdu {
+			if true {'},
 	Mutant{'a stale completion notice finishes the next scan', 'cmd.v', 'if n.scan.active { n.scan_iter_complete(payload, plen) } else { n.scan_idle_frames++ }', 'n.scan_iter_complete(payload, plen)'},
 	Mutant{'a scan may be started over a running one', 'scan.v', '\tif n.scan.active { return n.fail(.response_malformed) }\n', ''},
 	Mutant{'a failed scan blocks every later one', 'scan.v', '\tn.failure = .none\n\tif !n.chan_ok', '\tif !n.chan_ok'},
@@ -96,7 +98,7 @@ const mutants = [
 	Mutant{'the mandatory 24 Mb/s acknowledgement rate is not added', 'join.v', '\tif 9 < lowest_ofdm { ofdm |= u32(1) << u32(9 - first_ofdm_rate) }\n', ''},
 	Mutant{'a later element naming a rate overrides the first', 'join.v', '\t\t\t\tbasic = r & rate_basic_bit != 0\n\t\t\t\tbreak\n', '\t\t\t\tbasic = r & rate_basic_bit != 0\n'},
 	Mutant{'a refused join step leaves the card marked as failed', 'join.v', '\tif !n.failure.path_broken() { n.failure = .none }\n', ''},
-	Mutant{'a refused time event fails the whole join', 'join.v', '_ = n.join_step(n.protect_session(net)) // 5: advisory, see the header', 'if !n.join_step(n.protect_session(net)) { return false } // 5'},
+	Mutant{'a refused time event fails the whole join', 'join.v', '_ = n.join_step(n.protect_session(net)) // 6: advisory, see the header', 'if !n.join_step(n.protect_session(net)) { return false } // 6'},
 	Mutant{'a second join is allowed over the first', 'join.v', 'if n.join_active { return n.join_refuse(.join_already_active) }', ''},
 	Mutant{'the PHY context is never moved off channel 1', 'join.v', 'fw_ctxt_action_modify, u8(net.channel)))', 'fw_ctxt_action_modify, 1))'},
 	Mutant{'configuring the image forgets the earlier join', 'config.v', '\tn.join_active = false\n', ''},
