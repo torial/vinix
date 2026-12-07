@@ -749,3 +749,21 @@ one the beacon declares (its DS element), and a strong beacon can also be heard 
 neighbouring tuned channel, so it does not show that the card was tuned to channel 6 when
 it heard it. The per-channel line for a Settings scan is not logged (only the bring-up scan
 reports), so the heard-on counts for that scan were not captured.
+
+### Allocation check, 2026-12-06 (branch `vaio-net`, 26 commits on origin/master a8fdc9f83)
+
+`tests/kernel-allocs/run.sh` with V 0.5.2 `b563203` (and, for comparison, V 0.5.3
+`704ce5b`: same result) reports one heap allocation in the driver:
+`platform_amd64.v` `card_box = &resource.Resource(unsafe { &card_node })`, a cast to an
+interface. It is made once, under the `card_box == nil` guard, then reused for every
+reopen of the node and freed with it never (the node lives for the boot), which is the
+"one `box` made once" pattern from AGENTS.md. It is listed in `allowed.txt` with that
+reason. The two sites found on 2026-12-05 (`firmware_names`, `fw`) are gone.
+
+The script as a whole exits 1: 162 `NEW` lines, 161 of them in files this branch does not
+touch (`apple/`, `aarch64/`, `userland/`, ...), because `allowed.txt` on origin/master
+does not list them. That baseline was red before this branch; it was not re-run on a
+clean origin/master checkout, so "pre-existing" rests on the file list, not on a
+baseline run. A dry run of the harness also needs the kernel dependencies
+(`kernel/get-deps`); a checkout without them fails with "Please run the ./get-deps
+script first", which is not a result.
