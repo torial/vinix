@@ -1,7 +1,12 @@
 # Sony VAIO Fit 15A (SVF15N190X) network bring-up
 
-Status: plan, no driver code yet. Written 2026-11-29. The hardware owner has
-Vinix installed on the machine and no Windows or Linux boot media available.
+Status (2026-12-06): driver in `kernel/dev/iwm` (amd64 only). Confirmed on the Vaio:
+firmware bring-up (INIT and REGULAR images), configuration, passive scan, and
+`/dev/wlan0` listing, rescanning and radio on/off from Settings (2.4 GHz only). Not
+implemented: joining a network (no station queue, no WPA), 5 GHz (the SKU has it off), and
+the single-interface policy. Written 2026-11-29 as a plan; the sections below are the
+dated record, newest last. The hardware owner has Vinix installed on the machine and no
+Windows or Linux boot media available.
 
 ## What is known and what is not
 
