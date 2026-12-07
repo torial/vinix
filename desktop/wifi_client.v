@@ -38,7 +38,7 @@ enum WifiAdapter {
 	bcm4378
 	qca9377
 	n1
-	iwm7260 // Intel Wireless-N 7260: lists networks, cannot join one yet
+	iwm7260 // Intel Wireless-N 7260: joins open networks; a secured one gets the refusal test (no WPA2 yet)
 }
 
 struct WifiNetwork {
@@ -296,9 +296,7 @@ fn (s &WifiState) can_scan() bool {
 }
 
 fn (s &WifiState) can_join() bool {
-	// The Intel 7260 driver lists networks but does not join (its join ioctl
-	// answers "not supported"), so no join is offered for it.
-	return s.can_control() && s.radio_on && !s.scanning && s.adapter != .iwm7260
+	return s.can_control() && s.radio_on && !s.scanning
 		&& (s.driver_state == 3 || s.station_failed || (s.driver_state == 5 && s.adapter != .bcm4378))
 }
 
@@ -359,7 +357,8 @@ fn join_wifi_request(mut io DeviceIO, network &WifiNetwork, password []u8, remem
 	if !state.can_join() {
 		return if !state.radio_on { WifiResult.disabled } else { WifiResult.connect_failed }
 	}
-	if !network.secure && state.adapter != .qca9377 {
+	// The Qualcomm and Intel 7260 drivers join open networks; the others need a password.
+	if !network.secure && state.adapter != .qca9377 && state.adapter != .iwm7260 {
 		return .unsupported
 	}
 	for i in 0 .. state.count {

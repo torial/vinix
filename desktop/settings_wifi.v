@@ -378,7 +378,7 @@ fn (a &SettingsApp) wifi_pane(width int, height int) []ui2.Element {
 		}
 		if network.ssid_len > 0 {
 			button_frame := ui2.rect(f64(x + inner - 100), f64(y + 2), 100, 25)
-			if (network.secure && a.wifi_state.adapter != .iwm7260) || a.wifi_state.adapter == .qca9377 {
+			if network.secure || a.wifi_state.adapter == .qca9377 || a.wifi_state.adapter == .iwm7260 {
 				out << settings_button(a.wifi_join_actions[index], tr('settings.wifi.join.button'),
 					button_frame, a.wifi_can_join())
 			} else {
@@ -476,13 +476,11 @@ fn run_wifi_join(mut job WifiJoinJob, join fn (&WifiNetwork, []u8) WifiResult) {
 }
 
 fn (mut a SettingsApp) begin_wifi_join(network &WifiNetwork) {
-	if a.wifi_state.adapter == .iwm7260 {
-		a.wifi_action_result = .unsupported // no password prompt for a join that cannot happen
-	} else if network.secure {
+	if network.secure {
 		a.wifi_target = *network
 		a.wifi_target_name = wifi_network_name(network)
 		a.service_edit = false
-	} else if a.wifi_state.adapter == .qca9377 {
+	} else if a.wifi_state.adapter == .qca9377 || a.wifi_state.adapter == .iwm7260 {
 		a.start_wifi_join(network)
 	} else {
 		a.wifi_action_result = .unsupported

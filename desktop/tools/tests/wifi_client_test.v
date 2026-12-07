@@ -164,7 +164,7 @@ fn test_qca9377_open_join_and_retry_after_station_failure() {
 	assert !state.station_failed && !state.can_join()
 }
 
-fn test_intel_7260_is_named_from_the_chip_field_can_scan_and_is_never_offered_a_join() {
+fn test_intel_7260_is_named_from_the_chip_field_and_can_scan_and_join() {
 	mut mock := wifi_mock_state(true, false)
 	// Control: without the chip ID the adapter is the default, so the test below
 	// is about the ID and not about the fixture.
@@ -175,9 +175,44 @@ fn test_intel_7260_is_named_from_the_chip_field_can_scan_and_is_never_offered_a_
 	assert read_wifi_with(mut mock, mut state) == .ok
 	assert state.adapter == .iwm7260 && !state.station_failed
 	assert state.can_scan() // a rescan is allowed
-	assert !state.can_join() // joining is not implemented in the driver
-	// Even in the states where another adapter could join: ready, and "link".
-	wifi_fixture_put_at(mut mock.wifi_status_reply, 0, 5)
-	assert read_wifi_with(mut mock, mut state) == .ok
+	assert state.can_join() // the driver joins open networks and runs the refusal test on secured ones
+	// A radio that is off, or a scan in progress, still blocks it.
+	mut off := wifi_mock_state(false, false)
+	wifi_fixture_put_at(mut off.wifi_status_reply, 8, 0x7260)
+	assert read_wifi_with(mut off, mut state) == .ok
 	assert !state.can_join()
+}
+
+fn test_intel_7260_joins_an_open_network_with_no_password() {
+	mut mock := wifi_mock_state(true, false)
+	wifi_fixture_put_at(mut mock.wifi_status_reply, 8, 0x7260)
+	mut state := WifiState{}
+	assert read_wifi_with(mut mock, mut state) == .ok
+	assert join_wifi_with(mut mock, &state.networks[1], []) == .ok // "Guest", open
+	assert mock.ioctl_request == wifi_ioctl_join
+	assert wifi_le32(mock.ioctl_written, 0) == 5 && wifi_le32(mock.ioctl_written, 4) == 0
+	assert mock.ioctl_written[8..13] == 'Guest'.bytes()
+	assert mock.ioctl_written[40..].all(it == 0)
+	// A device that fails is never reported as success (the mock fails every ioctl, the status read
+	// that comes first included, so the exact result is the read's, not the join's).
+	mock.ioctl_error = .io
+	assert join_wifi_with(mut mock, &state.networks[1], []) != .ok
+}
+
+fn test_intel_7260_sends_a_password_for_a_secured_network_and_still_rejects_a_bad_one() {
+	mut mock := wifi_mock_state(true, false)
+	wifi_fixture_put_at(mut mock.wifi_status_reply, 8, 0x7260)
+	mut state := WifiState{}
+	assert read_wifi_with(mut mock, mut state) == .ok
+	assert join_wifi_with(mut mock, &state.networks[0], 'longenough'.bytes()) == .ok // "Vinix", secured
+	assert wifi_le32(mock.ioctl_written, 4) == 10 && mock.ioctl_written[40..50] == 'longenough'.bytes()
+	// Checks that do not depend on the adapter still hold: too short, and a password for an open one.
+	assert join_wifi_with(mut mock, &state.networks[0], 'short'.bytes()) == .invalid
+	assert join_wifi_with(mut mock, &state.networks[1], 'longenough'.bytes()) == .invalid
+	// An adapter that cannot join open networks (the default) still says so: control for the change.
+	mut other := wifi_mock_state(true, false)
+	mut other_state := WifiState{}
+	assert read_wifi_with(mut other, mut other_state) == .ok
+	assert other_state.adapter == .bcm4378
+	assert join_wifi_with(mut other, &other_state.networks[1], []) == .unsupported
 }
