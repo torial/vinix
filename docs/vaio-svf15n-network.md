@@ -1153,5 +1153,5 @@ old release one, so the join is a Terminal line (`join NAME`; fallback `join-bar
   `driver_iwm` is 8 with no 6 or 7 defined there; the base imports `netcore` anonymously (`import netcore as _`) and `inet.v` needed a
   named import for `netcore.driver_iwm` (the first release build failed on that). Driver id 8 must stay equal in `netcore/core.v`
   and `inet.v`; in the release tree `inet.v` takes it from netcore, so they cannot differ.
-- Mutants: the 41 new ones are all killed on `vaio-join` (31 data, 11 post, 8 parse: the data count was 28 of 31 until two
+- Mutants: 45 mutant lines were added for this work; the groups tagged data (31), post (11) and parse (8) are all killed on `vaio-join` (the data count was 28 of 31 until two
   invalid target texts were corrected and one equivalent mutant was replaced by a test of the real defect).
