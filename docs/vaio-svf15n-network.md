@@ -778,42 +778,73 @@ the list's signal strengths are refreshed. That confirms ioctl 0x5705 (radio) an
 restart behind it on silicon. Not covered: the exact elapsed time of the restart, and
 whether the list is empty while the radio is off (not photographed).
 
-## Review of the first pull request (2026-12-08, commit `c0aed05d4`)
+## M4: join an open network (plan, 2026-12-06; branch `vaio-join`, from `vaio-net`)
 
-A reviewer found four defects. All four were real and each was checked against the code. None was
-reachable in the hardware runs so far (the card was never put to sleep, the hardware switch was
-never blocked, and no scan has timed out on silicon).
+Goal: from Settings, join an open (no password) 2.4 GHz network, obtain an address by
+DHCP and carry traffic. Not in scope: WPA2 (M5), 5 GHz, power save, aggregation, roaming,
+a second interface. Reference: OpenBSD `if_iwm.c` (`iwm_auth`, `iwm_run`, `iwm_tx`, `iwm_rx_rx_mpdu`,
+`iwm_protect_session`, `iwm_mvm_add_sta`, `iwm_phy_ctxt_*`, `iwm_mac_ctxt_*`, `iwm_binding_update`),
+kept locally in `C:\Projects\vaio-fw-download\ref\`.
 
-1. **No suspend or resume callback** (`platform_amd64.v`). `devcore.pci_power_down_blocker()`
-   (`kernel/devcore/pci_state.v`) refuses every system sleep while a bound PCI device's driver lacks
-   either callback, so a machine with a 7260 could neither suspend nor hibernate, even with the radio
-   off or the microcode missing. Now registered: `suspend` stops the card (the existing shutdown), and
-   `resume` starts it again from cold only if the user's radio setting (`card_radio`) is on and the
-   microcode is present. A card that does not come back is reported by its status (fault); it does not
-   fail the machine's resume. **Not run on silicon.** The glue cannot be compiled by the model tests, so
-   the automatic check is a text check in `tests/iwm/run.v` (`check_glue_seams`): it finds the driver
-   registration block (its `shutdown:` entry is the control: if that is not found the check refuses to
-   report) and fails if `suspend:` or `resume:` is missing. It was seen to fail on glue with either
-   removed, and to refuse when the control was removed.
-2. **Hardware radio switch blocked at start-up read as "booting" for ever.** `run_init_commands`
-   returns success with the radio disabled; `bring_up` then stopped the card, leaving the stage short
-   of `configured`, which the status reports as state 2. The desktop refuses radio control in state 2
-   and the poll skips a card that is not up, so only a reboot or a manual start ioctl recovered.
-   `Nic.radio_blocked` now records what the last start-up read; the status then says state 3 (ready)
-   with the radio flag 0 and no error, and the log says why. Settings' "Turn on" (ioctl 0x5705) starts
-   the card again, which succeeds once the switch is released (`boot` clears the flag). The driver
-   still does not notice the switch being released by itself: a person has to turn the radio on again.
-3. **An aborted scan's end report could be taken for the next scan's** and
-4. **a failed abort was recorded as a recoverable scan timeout** were fixed by the reviewer in
-   `89c244509` ("settle expired scans before starting another"): `settle_scan` keeps reading until the
-   scan reports its end (bounded to 1 s, then `scan_abort_timeout`, a broken-command-path failure
-   that refuses further scans until the radio is turned off and on), a scan that already reported its
-   end is not aborted, and a failed abort keeps its own failure. **Unconfirmed on silicon:** that this
-   firmware sends an end report after an abort. If it does not, the first timed-out scan needs a radio
-   restart, and the failure name says so.
+### What has to exist, in order (the firmware offloads mechanics; the host runs 802.11)
 
-What this change added around items 3 and 4: the model's abort end report now survives a later scan
-request and arrives at its own time (before, a new request erased it, so a driver that did not wait
-passed the tests), a knob for an unanswered abort command (`no_abort_answer`), the tests in
-`tests/iwm/review_test.v`, and mutants tagged `(review)`. Items 1 and 2 are covered by the same
-tests and the text check above.
+1. Supported rates kept from beacons (done, `c23a44162`): an association request has to list them.
+2. Contexts before any transmit, each answered and logged by step: PHY context modify to the
+   AP's channel, MAC context add (station), binding, `ADD_STA` for the AP, and a session-protection
+   time event so the firmware stays on the channel through authentication and association.
+3. A TX queue (DQA, `SCD_QUEUE_CFG`, as the auxiliary queue already is): a TFD ring, the scheduler
+   byte-count update (generalise `update_sched`), and reclaim on the TX response notification.
+4. The TX response status is logged for every authentication and association frame: it says whether the
+   access point ACKed, which separates "never sent" from "sent, nobody answered".
+5. Authentication then association, built on the host (frame builder copied from ath10k's
+   `management_frame`, not shared, so the working driver is not touched). Parse status and AID,
+   update the MAC context to associated. Stay in CAM (no power save).
+6. Data path: received data frames (scan drops them today as `dropped_type`) are converted from
+   802.11 + LLC/SNAP to Ethernet and handed to `inet.receive_owned`; Ethernet frames from the stack
+   become 802.11 ToDS frames on the data queue.
+7. Failure and reset: any failed step restarts the radio by the path that already works on silicon,
+   instead of undoing contexts one by one, so a failed attempt leaves no stale MAC, binding or station.
+8. Scan while connected: refused with a named error (or the cached list), never a link drop.
+
+### Seams that must agree (nothing enforces these with a type; each gets a check)
+
+| Pair | Where | Check |
+|---|---|---|
+| IP-stack driver id | `kernel/netcore/core.v` and `kernel/socket/inet/inet.v` both define the ids | add `driver_iwm` to both; a test or assert that they are equal |
+| send hook | `driver_send()` match arm, `C.vinix_iwm_send`, and the carrier-wait list in `vinix_net_attach` | build both architectures; aarch64 needs the same stub ath10k has |
+| desktop state contract | `desktop/wifi_client.v` state and error codes during join | copy its validator into the driver test, as was done for the network list |
+| join ioctl | driver returns -95 for every join today; Settings never offers Join for `.iwm7260` | open networks only: driver accepts them, Settings offers Join for them, secured stay unsupported |
+| rel base vs branch | the ISOs are built from the release base plus cherry-picks | check each netcore/desktop edit applies there, and positive-control the binary |
+
+Interface policy (M6) is not expected to block: `vinix_net_attach` detaches whatever is attached.
+To confirm in code: which of `attach` and `attach_if_idle` the Ethernet driver uses.
+
+### Isolation tactics
+
+- New code in new files (`join.v`, `tx.v`) inside `kernel/dev/iwm`; the scan and configuration paths are
+  not edited except to route data frames and keep rates.
+- Join starts only from the ioctl, never at boot, so a join that crashes cannot take bring-up or the
+  scan log with it.
+- Failure recovery is the proven radio restart.
+- netcore changes are limited to one registration per seam above.
+
+### Hardware runs
+
+One run should show how far the chain got: a numbered step report like the 12-step configuration
+line, naming the first failed step, the TX ACK status of each management frame and any firmware error.
+Each run carries a one-photo check for the claim it makes (tray "Wi-Fi: connected", an IPv4 address, a
+ping to the gateway), because the permission mistake showed that a plausible cause is not a result.
+The Settings label fix ships in the same ISO and needs the real desktop rebuilt, with a positive
+control (the string `Intel Wireless-N 7260` present in the Settings binary inside the image).
+
+### Risks and alternatives set aside
+
+- The data transmit path has never run on this card (only the command queue has). The largest unknown is
+  the TX descriptor and queue setup, so the model gets a TX-queue fake before hardware, and the first
+  hardware run is expected to teach something, not to finish.
+- A test needs an access point with no security. Every network seen so far is secured. Options: an
+  open guest SSID on the owner's router for the test, an Android hotspot with security "None", or a
+  spare router. Without one, nothing past authentication can be confirmed on hardware.
+- Set aside: WPA2 first (needs the same data path plus the supplicant, so open comes first); sharing
+  ath10k's `station.v` (would couple two drivers; copied instead); letting the firmware's UMAC drive the
+  association (the 7260 image has no UMAC).
