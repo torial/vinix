@@ -414,3 +414,42 @@ const tx_frame_slots = 32
 // One slot: the command header, the TX command and a frame (an 802.11 header, LLC/SNAP and an
 // Ethernet payload of up to 1500 bytes) with room to spare.
 const tx_slot_bytes = 2048
+
+// ---- Joining a network: the contexts the firmware needs (M4) ------------------------
+// Layouts are the reference driver's (OpenBSD if_iwmreg.h), all little-endian and packed.
+// The driver names them here once; join.v builds the bytes and the tests read them back at
+// offsets typed from the reference, not from these constants.
+const cmd_mac_context = u8(0x28)
+const cmd_time_event = u8(0x29)
+const cmd_binding = u8(0x2b)
+const mac_context_cmd_bytes = 148 // 100 bytes of common fields, then a 48-byte station union
+const binding_cmd_bytes = 24 // v1: this image reports binding v1 and lacks BINDING_CDB_SUPPORT
+const time_event_cmd_bytes = 36
+const time_event_answer_bytes = 16
+const fw_ctxt_action_modify = u32(2)
+const fw_ctxt_invalid = u32(0xffffffff)
+// The one BSS this driver ever joins: MAC context 0, station 0, PHY context 0, colour 0
+// everywhere. The auxiliary station keeps id 1 and MAC index 4.
+const bss_mac_index = u32(0)
+const bss_sta_id = u8(0)
+const bss_phy_context = u32(0)
+const fw_mac_type_bss_sta = u32(5)
+const sta_flg_fat_en_msk = u32(3) << 26
+const sta_flg_mimo_en_msk = u32(3) << 28
+const te_bss_sta_aggressive_assoc = u32(0)
+const te_notif_host_event_start = u16(1) << 0
+const te_notif_host_event_end = u16(1) << 1
+const te_start_immediately = u16(1) << 11
+const max_macs_in_binding = 3
+// The four EDCA access categories in the order the reference lists them (best effort,
+// background, video, voice) and the transmit FIFO each one feeds.
+const tx_fifo_bk = u8(0)
+const tx_fifo_be = u8(1)
+const tx_fifo_vi = u8(2)
+const tx_fifo_vo = u8(3)
+// The rate table's legacy entries by the reference's index, in units of 500 kb/s; zero marks
+// a slot the reference uses for an HT rate.
+const legacy_rate_by_index = [u8(2), 4, 11, 22, 12, 18, 24, 0, 36, 48, 0, 72, 0, 96, 0, 108]!
+const first_ofdm_rate = 4
+const last_legacy_rate = 15
+const rate_basic_bit = u8(0x80)

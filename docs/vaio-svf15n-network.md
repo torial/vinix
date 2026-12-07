@@ -849,7 +849,7 @@ control (the string `Intel Wireless-N 7260` present in the Settings binary insid
   ath10k's `station.v` (would couple two drivers; copied instead); letting the firmware's UMAC drive the
   association (the 7260 image has no UMAC).
 
-### M4 command layouts read from the reference (2026-12-06; not yet implemented or run)
+### M4 command layouts read from the reference (2026-12-06; implemented in `join.v` the same day, see "Join contexts" below; not yet run on silicon)
 
 From OpenBSD `if_iwmreg.h` / `if_iwm.c` (all little-endian, packed). Lengths are the reference's
 `sizeof`, computed here from the field lists; they are checked against the model before use.
@@ -939,3 +939,50 @@ Plan, following that pattern:
 Risk to the proven bring-up: allocating the ring and writing its base is the only part that runs before a join. It is
 a small, boot-time change, and the bring-up log (`card up in ... ms`) is the check that it did not disturb anything. If
 that line changes or disappears, this part is reverted before anything else is looked at.
+
+### Join contexts: implemented against the model (2026-12-06; branch `vaio-join`; not run on silicon)
+
+`kernel/dev/iwm/join.v` gives the firmware what it needs to talk to one access point, in the reference's order
+(`iwm_auth`): (1) PHY context 0 MODIFY to the access point's channel, (2) MAC context ADD, (3) binding ADD,
+(4) station ADD for the access point (station 0, queues 5 to 8), (5) a protecting time event (two beacon intervals).
+`Nic.join_contexts(&Network)` runs them and fills `Nic.join` (`JoinReport`: steps run, failed mask, first failure, the raw
+answers). The five commands are built by functions that read only their arguments (`mac_context_cmd`, `binding_cmd`,
+`ap_station_cmd`, `protect_session_cmd`, `ack_rate_masks`), so a test reads each field back at the offset the
+reference gives it. The tests type those offsets and the expected bytes from the reference structures, not from the
+driver's constants (`tests/iwm/join_test.v`, 20 tests); 16 mutants cover the join code (`tests/iwm/mutants.v`).
+
+Decisions that a hardware result can overturn:
+- **Order and stop rule.** Steps 1 to 4 each depend on the one before; the sequence stops at the first refusal. The time
+  event only keeps the firmware on the channel, so its refusal is recorded (`failed_mask` bit 5) and the join still counts
+  as complete (`JoinReport.complete`). Whether the firmware really needs the order the model insists on is not known.
+- **A refusal is a report, not a card fault.** A step the firmware answers with its failure flag, or with a bad status, is
+  recorded in `Nic.join` and the card's own `failure` is cleared, so `/dev/wlan0` does not report a fault for it. A card that
+  stops answering (`command_timeout`, `hardware_error`, `nic_lock_timeout`) stays a fault.
+- **No teardown.** Nothing here removes a context. The recovery for a failed or finished join is the radio restart that already
+  boots the image again (`configure_regular` clears `join` and `join_active`). `join_active` turns on just before the MAC
+  context is sent, even if it is refused, because the firmware may hold it; a second join is refused by name
+  (`join_already_active`) until the image is restarted.
+- **Answer polarity, kept raw.** The binding answer is a status where 0 is success; an answer too short to hold a status is
+  `response_malformed`, never a zero. The time event's status is accepted at 0 as in the reference, but the header comment of the
+  structure says bit 0 means success; the raw words (`te_status`, `te_id`, `te_unique`, `te_color`) and the answer length are kept so the
+  first run settles it.
+- **Not filled in.** Long preamble, long slots, the standard's default EDCA set (the access point's own is not read), no
+  protection flags, no QoS update. These are values every access point accepts; association-time tuning comes with M5.
+- **Acknowledgement rates.** `ack_rate_masks` follows `iwm_ack_rates`: the access point's basic rates by value (the first
+  element naming a rate decides), plus the mandatory rates below the lowest, with 1 Mb/s and 6 Mb/s always allowed. Expected
+  values in the test were worked out by hand from that function.
+
+Not in this step: authentication and association frames, the TX path, the station update after association (MAC context
+MODIFY with the association id, quotas, `LQ_CMD`), the data path, the platform ioctl and Settings.
+
+### Correction to the TX queue design (2026-12-06, found while implementing the join contexts)
+
+The bullet above that says the reference "sends no `SCD_QUEUE_CFG` for them" is wrong. `iwm_init_hw` (OpenBSD, after the
+scan configuration and before authentication) calls `iwm_enable_txq(sc, IWM_STATION_ID, qid, fifo, 0, IWM_TID_NON_QOS, 0)`
+for each of the four queues 5 to 8 (`qid = IWM_DQA_MIN_MGMT_QUEUE + ac`). `iwm_enable_ac_txq` (no station) was the function read
+earlier, and it is only used for the command queue, the legacy layout and the legacy auxiliary queue. So each station queue
+gets, as the auxiliary queue already does: a write of `HBUS_TARG_WRPTR = queue << 8 | 0`, then `SCD_QUEUE_CFG` with sta_id 0,
+tid 0 (`IWM_TID_NON_QOS`), the queue number, enable 1, aggregate 0, the access category's FIFO (queue 5 best effort = FIFO 1,
+6 background = 0, 7 video = 2, 8 voice = 3), window `frame_limit`, ssn 0. Everything else in the design stands. The join
+sequence therefore starts by enabling the four queues (one reported step), before the PHY context, so that the station's
+`tfd_queue_msk` names queues the firmware already knows.

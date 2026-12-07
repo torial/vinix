@@ -70,14 +70,18 @@ fn (mut n Nic) add_aux_station() bool {
 }
 
 fn (mut n Nic) add_phy_context(id u32) bool {
+	// 2.4 GHz channel 1, 20 MHz; a join moves the context to the access point's channel.
+	return n.send_phy_context(id, fw_ctxt_action_add, 1)
+}
+
+fn (mut n Nic) send_phy_context(id u32, action u32, channel u8) bool {
 	mut body := [phy_context_cmd_bytes]u8{}
 	store_word(&body[0], 0, id) // id and colour 0
-	store_word(&body[0], 4, fw_ctxt_action_add)
-	// channel info: 2.4 GHz channel 1, 20 MHz; the channel is replaced when the
-	// context is used.
+	store_word(&body[0], 4, action)
+	// channel info: 2.4 GHz, 20 MHz
 	unsafe {
 		body[16] = phy_band_24
-		body[17] = 1
+		body[17] = channel
 	}
 	store_word(&body[0], 20, n.tx_antennas())
 	rx := n.rx_antennas()
@@ -92,6 +96,9 @@ pub fn (mut n Nic) configure_regular() bool {
 	if n.stage != .queue_ready { return n.fail(.response_malformed) }
 	if n.cmd_queue != cmd_queue_dqa { return n.fail(.unsupported_firmware) }
 	n.cfg = ConfigReport{}
+	// A freshly booted image holds no contexts, whatever the last one did.
+	n.join = JoinReport{}
+	n.join_active = false
 	if !n.config_step(n.send_tx_ant_config()) { return false } // 1
 	if !n.config_step(n.send_phy_db()) { return false } // 2
 	if !n.config_step(n.send_phy_config()) { return false } // 3

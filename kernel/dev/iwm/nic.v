@@ -89,6 +89,9 @@ pub enum Failure {
 	no_channel_list    // the NVM held no usable channel list, so there is nothing to scan
 	unsupported_firmware // this firmware needs a layout the driver does not implement
 	scan_abort_timeout // firmware never confirmed the scan stopped
+	join_target_invalid  // the network named for a join cannot be joined (channel or address impossible)
+	join_not_ready       // a join was asked for before configuration, or while a scan runs
+	join_already_active  // the contexts of an earlier join are still set up; stop the card first
 }
 
 // PCI COMMAND register bits the card needs. Memory decoding lets the CPU reach
@@ -186,6 +189,8 @@ pub mut:
 	pend_group     u8
 	lenient_misses u32
 	cfg            ConfigReport
+	join           JoinReport
+	join_active    bool // a MAC context (and what hangs on it) may exist in the firmware
 	scan           ScanState
 	scan_idle_frames u32 // scan notifications that arrived while no scan ran
 	scan_capa      u32 // how many channels the firmware can scan in one request

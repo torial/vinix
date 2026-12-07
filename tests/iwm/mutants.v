@@ -90,6 +90,22 @@ const mutants = [
 	Mutant{'the extended supported rates element is ignored', 'scan.v', '1, 50 { // supported rates', '1 { // supported rates'},
 	Mutant{'the rate list is not capped at sixteen', 'scan.v', '\t\t\t\t\tif found.rate_count >= 16 { break }\n', ''},
 	Mutant{'a later beacon without rates erases the rates already learnt', 'scan.v', 'if found.rate_count == 0 && old.rate_count != 0 {', 'if false {'},
+	Mutant{'the access point station names only the first queue', 'join.v', 'store_word(p, 40, u32(0xf) << dqa_min_mgmt_queue)', 'store_word(p, 40, u32(1) << dqa_min_mgmt_queue)'},
+	Mutant{'the MAC context carries the access point\'s address as our own', 'join.v', 'p[16 + i] = mac[i] // our address', 'p[16 + i] = net.bssid[i] // our address'},
+	Mutant{'a binding answer too short to hold a status is read as success', 'join.v', '\t// Status 0 is success here, so an answer too short to hold a status must not be read as one.\n\tif n.resp_len < 4 { return n.fail(.response_malformed) }\n', ''},
+	Mutant{'the mandatory 24 Mb/s acknowledgement rate is not added', 'join.v', '\tif 9 < lowest_ofdm { ofdm |= u32(1) << u32(9 - first_ofdm_rate) }\n', ''},
+	Mutant{'a later element naming a rate overrides the first', 'join.v', '\t\t\t\tbasic = r & rate_basic_bit != 0\n\t\t\t\tbreak\n', '\t\t\t\tbasic = r & rate_basic_bit != 0\n'},
+	Mutant{'a refused join step leaves the card marked as failed', 'join.v', '\tif !n.failure.path_broken() { n.failure = .none }\n', ''},
+	Mutant{'a refused time event fails the whole join', 'join.v', '_ = n.join_step(n.protect_session(net)) // 5: advisory, see the header', 'if !n.join_step(n.protect_session(net)) { return false } // 5'},
+	Mutant{'a second join is allowed over the first', 'join.v', 'if n.join_active { return n.join_refuse(.join_already_active) }', ''},
+	Mutant{'the PHY context is never moved off channel 1', 'join.v', 'fw_ctxt_action_modify, u8(net.channel)))', 'fw_ctxt_action_modify, 1))'},
+	Mutant{'configuring the image forgets the earlier join', 'config.v', '\tn.join_active = false\n', ''},
+	Mutant{'the binding lists a second MAC it does not have', 'join.v', 'store_word(p, 8 + i * 4, fw_ctxt_invalid)', 'store_word(p, 8 + i * 4, 0)'},
+	Mutant{'the time event protects one interval, not two', 'join.v', 'duration := if bi != 0 { bi * 2 } else { u32(1024) }', 'duration := if bi != 0 { bi } else { u32(1024) }'},
+	Mutant{'the time event status is read from the wrong word', 'join.v', 'n.join.te_status = n.frame_word(r, 0)', 'n.join.te_status = n.frame_word(r, 8)'},
+	Mutant{'a channel outside 1 to 14 is joined', 'join.v', 'if net.channel < 1 || net.channel > 14 || !mac_plausible(net.bssid) {', 'if !mac_plausible(net.bssid) {'},
+	Mutant{'a join is accepted while a scan runs', 'join.v', 'if (n.stage != .configured && n.stage != .scanned) || n.scan.active {', 'if (n.stage != .configured && n.stage != .scanned) {'},
+	Mutant{'the access point station is given the auxiliary station\'s id', 'join.v', 'p[16] = bss_sta_id', 'p[16] = 1'},
 ]
 
 fn run_suite(root string, work string, mutate Mutant) (int, string) {

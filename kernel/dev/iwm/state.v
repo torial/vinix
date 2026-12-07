@@ -110,3 +110,26 @@ pub mut:
 	first_failure Failure
 	add_sta_status u32
 }
+
+// What joining a network did, step by step: the five commands that give the firmware
+// somewhere to put an association (PHY context channel, MAC context, binding, station,
+// protecting time event). A refusal here is a reason to report, not a card fault.
+pub struct JoinReport {
+pub mut:
+	steps_run     u32
+	failed_mask   u32 // bit per step that was refused or went unanswered
+	first_failed  u32 // 1-based number of the first failed step, 0 for none
+	first_failure Failure
+	// Why the request was turned away before any command was sent (none: it was not).
+	refused Failure
+	// The raw answers, kept as the firmware sent them: which polarity the time event's
+	// status really has is something only a run can say.
+	binding_status u32
+	add_sta_status u32
+	te_len         u32 // bytes in the time event's answer (0: no answer was read)
+	te_status      u32
+	te_id          u32
+	te_unique      u32
+	te_color       u32
+	complete       bool // steps 1 to 4 all succeeded: the firmware has a station for the access point
+}

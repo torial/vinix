@@ -104,6 +104,19 @@ mut:
 	only_offload    bool // only the offload-complete notification, not the iteration one
 	refuse_phy_db   bool // answer PHY_DB with the failure flag
 	refuse_dqa      bool // answer the DQA switch with the failure flag (its code is 0, so fail_code cannot name it)
+	// M4: the join contexts. The order the model insists on (channel, MAC, binding, station,
+	// time event) is the reference driver's; that the firmware insists on it is NOT established.
+	phy_channel     [3]u8 // channel each PHY context was last given
+	phy_modified    int   // PHY context MODIFY commands accepted
+	mac_ctx         bool  // the BSS MAC context was added
+	mac_ctx_bssid   []u8
+	binding         bool
+	ap_sta          bool  // the station for the access point was added
+	time_event      bool
+	binding_status  u32   // what the binding answers; 0 is success
+	binding_short   bool  // the binding answer carries no status at all
+	te_status       u32   // what the time event answers in its status word (the reference accepts 0)
+	te_short        bool  // the time event answer is shorter than its layout
 	// The radio: frames heard during a scan, in the order they arrive. They are
 	// held until the host has posted receive buffers, as the card's FIFO would.
 	air             []AirFrame
@@ -608,6 +621,10 @@ fn (mut c FakeCard) respond(code u8, group u8, idx u8, q u8, body []u8) {
 			c.answer(code, idx, q, if ok { flags } else { flags | cmd_flag_failed }, [])
 		}
 		cmd_add_sta {
+			if body.len == add_sta_cmd_bytes && body[16] == 0 {
+				c.respond_ap_station(code, idx, q, flags, body)
+				return
+			}
 			ok := c.aux_enabled && body.len == add_sta_cmd_bytes && body[16] == aux_sta_id &&
 				(u32(body[40]) | u32(body[41]) << 8) == (u32(1) << aux_queue_dqa) && body[4] == u8(mac_index_aux)
 			if !ok {
@@ -620,9 +637,82 @@ fn (mut c FakeCard) respond(code u8, group u8, idx u8, q u8, body []u8) {
 			c.answer(code, idx, q, flags, p)
 		}
 		cmd_phy_context {
-			ok := body.len == phy_context_cmd_bytes && body[4] == u8(fw_ctxt_action_add) && body[0] < u8(num_phy_ctx)
-			if ok { c.phy_ctx++ }
+			// Offsets and actions below are typed from the reference's struct, on purpose
+			// not from the driver's constants. id and colour at 0, action at 4, band at 16,
+			// channel at 17.
+			mut ok := body.len == phy_context_cmd_bytes && body[0] < u8(num_phy_ctx)
+			if ok && body[4] == 1 { // add
+				c.phy_ctx++
+			} else if ok && body[4] == 2 { // modify
+				ok = int(body[0]) < c.phy_ctx && body[16] == 1 && body[17] >= 1 && body[17] <= 14
+				if ok {
+					c.phy_channel[body[0]] = body[17]
+					c.phy_modified++
+				}
+			} else {
+				ok = false
+			}
 			c.answer(code, idx, q, if ok { flags } else { flags | cmd_flag_failed }, [])
+		}
+		cmd_mac_context {
+			// action 4, type 8 (5 = BSS station), node address 16, BSSID 24, ack rates 32 and 36,
+			// filter flags 52, access category table 60 (8 bytes each, indexed by FIFO).
+			mut ok := body.len == 148 && !c.mac_ctx && body[0] == 0 && body[4] == 1 && body[8] == 5
+			if ok { for i in 0 .. 6 { if body[16 + i] != model_mac[i] { ok = false } } }
+			mut any := false
+			if ok { for i in 0 .. 6 { if body[24 + i] != 0 { any = true } } }
+			ok = ok && any
+			ok = ok && body[32] & 1 != 0 && body[36] & 1 != 0 // 1 and 6 Mb/s are always there
+			ok = ok && body[52] & 0x04 != 0 && body[52] & 0x40 != 0 // group frames and beacons
+			if ok {
+				for k in 0 .. 4 {
+					at := 60 + 8 * k
+					cw_min := int(body[at]) | int(body[at + 1]) << 8
+					cw_max := int(body[at + 2]) | int(body[at + 3]) << 8
+					if body[at + 4] == 0 || body[at + 5] != u8(1 << k) || cw_min == 0 || cw_max < cw_min { ok = false }
+				}
+			}
+			if ok {
+				c.mac_ctx = true
+				c.mac_ctx_bssid = body[24..30].clone()
+			}
+			c.answer(code, idx, q, if ok { flags } else { flags | cmd_flag_failed }, [])
+		}
+		cmd_binding {
+			// 24 bytes: id and colour 0, action 4, macs[3] at 8, phy at 20.
+			ok := body.len == 24 && c.mac_ctx && !c.binding && body[4] == 1 && c.phy_ctx > 0 &&
+				u32(body[8]) | u32(body[9]) << 8 == 0 && body[12] == 0xff && body[16] == 0xff && body[20] < u8(c.phy_ctx)
+			if !ok {
+				c.answer(code, idx, q, flags | cmd_flag_failed, [])
+				return
+			}
+			c.binding = true
+			if c.binding_short {
+				c.answer(code, idx, q, flags, [])
+				return
+			}
+			mut p := []u8{len: 4}
+			put32(p.data, 0, c.binding_status)
+			c.answer(code, idx, q, flags, p)
+		}
+		cmd_time_event {
+			// 36 bytes: id and colour 0, action 4, event id 8, interval 24, duration 28,
+			// repeat 32, policy 34. It names the station, which has to exist.
+			ok := body.len == 36 && c.ap_sta && !c.time_event && body[4] == 1 && body[8] == 0 &&
+				(u32(body[28]) | u32(body[29]) << 8) > 0
+			if !ok {
+				c.answer(code, idx, q, flags | cmd_flag_failed, [])
+				return
+			}
+			c.time_event = true
+			mut p := []u8{len: if c.te_short { 8 } else { 16 }}
+			put32(p.data, 0, c.te_status)
+			put32(p.data, 4, 0)
+			if !c.te_short {
+				put32(p.data, 8, 1) // unique id
+				put32(p.data, 12, 0)
+			}
+			c.answer(code, idx, q, flags, p)
 		}
 		cmd_scan_request {
 			ok := c.take_scan(body)
@@ -795,4 +885,21 @@ fn new_rig() &Rig {
 	// What the driver asks the PCI layer for decides whether the card may DMA.
 	r.card.bus_master = pci_command_for_polling(0) & 4 != 0
 	return r
+}
+
+// ADD_STA for the access point (station 0): add, the BSS MAC context's id, the address the
+// MAC context named, the four access-category queues, and a binding to hang it on.
+fn (mut c FakeCard) respond_ap_station(code u8, idx u8, q u8, flags u8, body []u8) {
+	mut ok := c.mac_ctx && c.binding && !c.ap_sta && body[0] == 0 && body[4] == 0
+	if ok { for i in 0 .. 6 { if body[8 + i] != c.mac_ctx_bssid[i] { ok = false } } }
+	// tfd_queue_msk at 40: queues 5 to 8; tid_disable_tx at 2.
+	ok = ok && (u32(body[40]) | u32(body[41]) << 8 | u32(body[42]) << 16 | u32(body[43]) << 24) == 0x1e0
+	if !ok {
+		c.answer(code, idx, q, flags | cmd_flag_failed, [])
+		return
+	}
+	if c.add_sta_status & 0xff == add_sta_success { c.ap_sta = true }
+	mut p := []u8{len: 4}
+	put32(p.data, 0, c.add_sta_status)
+	c.answer(code, idx, q, flags, p)
 }

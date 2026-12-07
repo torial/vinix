@@ -133,6 +133,9 @@ fn failure_name(f Failure) &char {
 		.scan_abort_timeout { c'firmware did not report completion after the scan abort' }
 		.no_channel_list { c'the NVM gave no usable channel list, so there was nothing to scan' }
 		.unsupported_firmware { c'this firmware needs a queue layout the driver does not implement' }
+		.join_target_invalid { c'the network cannot be joined: its channel or address is impossible' }
+		.join_not_ready { c'a join was asked for before the card was configured, or during a scan' }
+		.join_already_active { c'the card still holds an earlier join; it must be restarted before joining again' }
 	}
 }
 
