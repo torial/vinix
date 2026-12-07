@@ -908,9 +908,24 @@ queue (id 1) already has its own ring and its base address (`fh_mem_cbbc_queue`)
 (`boot.v:96-97`), then enabled with `SCD_QUEUE_CFG`. It has never carried a frame.
 
 Plan, following that pattern:
-- A third ring, queue 4 (the DQA "BSS client" queue, which carries management and data for a station), allocated
-  from the pool with its base programmed in `boot.v` next to the auxiliary queue's, and enabled after the configuration
-  steps by `SCD_QUEUE_CFG` as the auxiliary queue is. The station entry's `tfd_queue_msk` names it.
+- **Corrected after reading `iwm_tx` and `iwm_enable_ac_txq` (same day): the first draft of this item was wrong.**
+  The reference (OpenBSD, which works with this firmware family) uses one queue per access category in DQA mode,
+  queues 5 to 8 (`DQA_MIN_MGMT_QUEUE + ac`); management frames use the best-effort queue (5). It sends no `SCD_QUEUE_CFG`
+  for them. It allocates every ring and writes each ring's base (`FH_MEM_CBBC_QUEUE`) before the firmware starts
+  (`iwm_nic_tx_init`), sets `SCD_GP_CTRL` auto-active + enable-31-queues (already set here), and names the queues in the
+  station entry's `tfd_queue_msk` (bits 5 to 8); the firmware and the scheduler's auto-active mode do the rest.
+  Whether that is enough on this card is unproven, so the first run logs the scheduler status of queue 5 before and after the first
+  transmit.
+- Rings 5 to 8 (the four, as the reference names all four in the mask; only 5 carries frames at first) allocated from the pool
+  with their bases programmed in `boot.v` next to the auxiliary queue's.
+- Frame layout, as the reference builds it: command header (code `TX_CMD`, queue, index), the TX command (len, tx_flags, rate,
+  sta_id, life time, scratch pointer...), the 802.11 header copied into the command (padded to 4 bytes with the pad flag set), then
+  the payload. The descriptor has two buffer pointers for the command part (the first is 16 bytes: `TB0_SIZE`) and one more for
+  the payload. The scheduler byte-count entry is `sta_id << 12 | length` (length + CRC + delimiter, in dwords when the
+  firmware has `DW_BC_TABLE`, which this image has); the command queue's constant entry has no station.
+- Management frames use the lowest basic rate and no retry beyond the default; data uses the firmware's own rate table
+  after the link-quality command (`LQ_CMD`, v1 here), so a station that never sends `LQ_CMD` transmits data at whatever the
+  firmware defaults to. Open question for the first data run.
 - Frame slots: one TX command header + 802.11 frame per in-flight frame. The hardware ring is 256 entries and wraps at 256,
   but at most 32 frames are in flight (slot = index mod 32), so the pool grows by about 70 KB, not 512 KB.
   `pool_bytes_needed` is 2 MiB and the receive buffers use most of it: it is raised, and the carve order is
