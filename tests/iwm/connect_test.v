@@ -318,3 +318,21 @@ fn test_a_line_that_names_nothing_clear_is_invalid_and_never_trimmed_to_fit() {
 	cmd, name := parse_of('join  ')
 	assert cmd == .open && name == ' '
 }
+
+fn test_the_bare_join_and_the_report_are_their_own_commands() {
+	cmd, name := parse_of('join-bare Torial-guest\n')
+	assert cmd == .open_bare && name == 'Torial-guest'
+	// "join-bare" is not "join" with a name that starts with "-bare".
+	cmd2, name2 := parse_of('join -bare x')
+	assert cmd2 == .open && name2 == '-bare x'
+	for line in ['report', 'report\n', 'report\r\n'] {
+		c, got := parse_of(line)
+		assert c == .report && got == '', 'report line ${line.bytes()}'
+	}
+	// Anything that is not exactly the word is refused; the report takes no name.
+	for line in ['join-bare', 'join-bare ', 'reports', 'report ', 'report now', 'Report', ' report',
+		'report\nreport', 'reportjoin Guest', 'join-bareGuest'] {
+		c, _ := parse_of(line)
+		assert c == .invalid, 'accepted: ${line.bytes()}'
+	}
+}

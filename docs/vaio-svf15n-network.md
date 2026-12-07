@@ -1086,9 +1086,10 @@ status 0, association refused with a non-zero status (or the access point never 
   test ISO has to be built with the desktop rebuilt for it to show (check the Settings binary for the string).
   A refused join shows the generic "Could not connect to this network."; there is no IP interface yet, so a successful open
   join shows nothing in the tray: the proof is in `/proc/bootlog` and the status words.
-- **Not yet.** MAC context MODIFY with the id after association, `LQ_CMD`, the data path (receive into the network stack, transmit
-  from it), carrier and DHCP. The first hardware run therefore tests the join chain, the transmit path and the association exchange,
-  and nothing beyond.
+- **Not yet (as of test10; superseded by "The data path" below).** MAC context MODIFY with the id after association, `LQ_CMD`, the
+  data path (receive into the network stack, transmit from it), carrier and DHCP. Test10 therefore tested the join chain, the
+  transmit path and the association exchange, and nothing beyond. It passed on silicon (open join of `Torial-guest`: association
+  status 0, id 1; refusal test of `Torial`: authentication 0, association refused with status 40).
 
 ### Terminal trigger for the join (2026-12-06; for builds whose Settings cannot join)
 
@@ -1102,3 +1103,37 @@ the Settings change above cannot ride on it. `/dev/wlan0` therefore also takes o
 - Anything else, an empty or over-long (more than 32) or non-printable name, is refused and logged; the name is never trimmed.
   Spaces belong to the name. Trailing line ends are ignored. Parsing is `parse_join_command` (pure, tested).
 - The shell reports a "write error" for the refusal test: the driver answers -95 by design. The result is in `/proc/bootlog`.
+
+### The data path (2026-12-06, overnight; branch `vaio-join`; implemented against the model, not run on silicon)
+
+After a successful open association the driver finishes the association, starts the data path and attaches itself to the IP stack.
+`/dev/wlan0` takes two more lines: `join-bare NAME` (as `join`, without the MAC context update) and `report` (writes the data path's
+counters to `/proc/bootlog`; takes no name).
+
+- **Finishing the association** (`post.v`, `finish_association`). Waits up to 300 ms for a beacon if none was heard during the
+  exchange, then sends in the reference's order: MAC context MODIFY (associated, id, beacon interval, DTIM period and the time to
+  the next DTIM; without a heard TIM element it sends the context as it was, beacons still passing, and says `WITHOUT beacon timing`),
+  multicast filter, MAC power table (power saving off; keep-alive at least 25 s and three DTIM periods), time quota (skipped when
+  the firmware shares time itself; 48-byte or 64-byte layout by capability). A refused step is recorded in a bit mask and the
+  data path still starts; only a card that stops answering ends the sequence. Refused unless an association was accepted for this
+  network: `AssocResult` has `.associated` as its zero value, so a fresh report looks associated, and the guard also requires
+  `assoc.attempted`.
+- **Codec** (`dataframe.v`, pure). 802.11 data frame (To-DS/From-DS, QoS and order bit, RFC 1042 LLC/SNAP) to Ethernet and back. A
+  received frame is set aside, with its own counter per reason, if it is short, not data, of an unsupported subtype, in the wrong
+  direction, for another station, from another access point, our own broadcast relayed back, encrypted, fragmented, aggregated, not
+  SNAP, or oversize. A retransmission (retry bit and the sequence number of the previous unicast frame) is dropped.
+- **Transmit** (`data.v`). Never waits: the frame is built into one of the 32 transmit slots and the doorbell rung; the firmware's
+  answer frees the slot when the poll reads it. A slot unanswered for 3 s is freed and counted (`tx_reaped`); an answer that arrives
+  later is a stray, not a second free. Sent at the lowest basic rate with an explicit rate word (no `LQ_CMD`), data TID 0, retry limit 7.
+  A null frame is sent after 30 s without traffic so the access point keeps the association.
+- **Receive.** The poll converts each data frame into a 16-slot ring; the frames are handed to the stack after the card lock is
+  released, because the stack answers some frames (ARP, TCP) by sending, which takes the lock again. Lock order: `card_deliver`,
+  then the stack's lock, then `card_lock`. A frame stays in its slot until the stack has returned, so it cannot be overwritten.
+- **Stack attachment** (`platform_amd64.v`). The driver id is 8 (`driver_iwm`, send symbol `vinix_iwm_send`). Attaching happens after
+  the join ioctl has released the card (it starts DHCP, whose first frame comes straight back into the send function). It takes
+  over from any previous interface (the wired one) and logs the previous owner's number. A deauthentication or disassociation ends
+  the data path in the poll, logs the reason and detaches. Scanning is refused (-16) while connected; Settings shows state 5.
+- **The card is kept awake** for as long as the data path is up (one NIC lock reference), so a send never waits for the hardware.
+- **What is not known.** Whether the firmware delivers data frames and broadcasts as modelled, whether it accepts the MAC context
+  MODIFY, power table and quota command, whether lowest-rate data without `LQ_CMD` is acknowledged, and whether DHCP completes.
+  `join-bare` exists to separate the first of these from the rest; `report` shows every counter in one place.

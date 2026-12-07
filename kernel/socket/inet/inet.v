@@ -84,6 +84,7 @@ pub const driver_ath10k = 5
 pub const driver_usb_ecm = netcore.driver_usb_ecm
 pub const driver_linuxkpi = netcore.driver_linuxkpi
 pub const driver_i219 = netcore.driver_i219
+pub const driver_iwm = netcore.driver_iwm
 
 pub struct SockaddrIn {
 pub mut:

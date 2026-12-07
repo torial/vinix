@@ -96,7 +96,7 @@ pub fn carrier_selftest() bool {
 			}
 		}
 		mac := [u8(2), 0, 0, 0, 0, 1]!
-		for driver in [driver_rtl8169, driver_ath10k]! {
+		for driver in [driver_rtl8169, driver_ath10k, driver_iwm]! {
 			if vinix_net_attach(&mac[0], driver) != 0 { return false }
 			if vinix_net_owner() != driver { return false }
 			client := dhcp_client()

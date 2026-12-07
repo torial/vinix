@@ -116,6 +116,23 @@ fn test_the_state_says_what_the_card_can_do() {
 	assert le32_at(s, 164) == 1 && le32_at(s, 0) == 3
 }
 
+fn test_a_connected_card_reports_state_5_and_a_link_and_only_while_it_is() {
+	rig := scanned_rig()
+	idle := wlan_status(rig, up)
+	assert le32_at(idle, 0) == 3 && le32_at(idle, 180) == 0
+	c := wlan_status(rig, WlanView{ radio: true, connected: true })
+	assert le32_at(c, 0) == 5 && le32_at(c, 180) == 1 && desktop_takes_status(c)
+	// Connected means nothing with the radio off or the firmware missing, and a fault wins.
+	off := wlan_status(rig, WlanView{ radio: false, connected: true })
+	assert le32_at(off, 0) == 3 && le32_at(off, 180) == 0
+	m := wlan_status(rig, WlanView{ radio: true, connected: true, firmware_missing: true })
+	assert le32_at(m, 0) == 1
+	mut bad := scanned_rig()
+	bad.nic.failure = .hardware_error
+	f := wlan_status(bad, WlanView{ radio: true, connected: true })
+	assert le32_at(f, 0) == 6
+}
+
 // ---- networks ---------------------------------------------------------------------
 
 fn test_the_networks_are_packed_strongest_first_in_the_shared_layout() {

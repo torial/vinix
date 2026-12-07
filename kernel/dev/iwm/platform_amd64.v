@@ -4,8 +4,9 @@
 // /proc/bootlog, and leaves the card running so that /dev/wlan0 can scan again and
 // list what it heard. /dev/wlan0 follows the shared Wi-Fi ABI (see abi.v); it can
 // scan and list networks, switch the radio off and on, and report its state. It
-// cannot join a network (the ioctl answers "not supported") and attaches no IP
-// interface, so it cannot disturb the wired one.
+// joins an OPEN network (a secured one only gets the refusal test: WPA2 is not
+// implemented) and then attaches itself to the IP stack as the active interface,
+// taking over from the wired one for as long as the association lasts.
 //
 // This file is glue: the logic that can be tested without hardware is in the other
 // files, and this one holds the locking and the device node only.
@@ -23,6 +24,7 @@ import katomic
 import klock
 import memory
 import resource
+import socket.inet
 import stat
 import usercopy
 import x86.kio
@@ -48,6 +50,13 @@ __global (
 	card_gate voidptr
 	card_lock klock.Lock
 	card_busy bool
+	// Taken while frames are handed to the network stack (see deliver_frames); never while
+	// card_lock is held, because the stack answers some frames by sending, which takes card_lock.
+	// Lock order: card_deliver, then net_lock (inside inet), then card_lock.
+	card_deliver        klock.Lock
+	card_net_attached   bool // this driver is the network stack's interface
+	card_attach_pending bool // a join succeeded: attach once the ioctl has let go of the card
+	card_send_busy      u32  // frames the stack offered while an ioctl held the card
 	card_node WifiNode
 	card_box  &resource.Resource = unsafe { nil }
 )
@@ -466,8 +475,25 @@ fn bring_up() bool {
 // Switch the card off: stop the firmware and let the hardware sleep.
 fn radio_off() {
 	card_up = false
+	net_teardown()
 	card_nic.scan.active = false
 	card_nic.stop_device()
+}
+
+// Stop frames flowing and give the network stack its interface back. The caller has claimed the
+// card, so the poll leaves it alone; what it may still be doing is handing the stack a frame, and
+// taking and letting go of card_deliver waits that out before anything is reset.
+fn net_teardown() {
+	card_lock.acquire()
+	card_nic.data_stop()
+	card_lock.release()
+	card_deliver.acquire()
+	card_deliver.release()
+	if card_net_attached {
+		card_net_attached = false
+		inet.detach_owned(inet.driver_iwm)
+		C.kprintf(c'iwm: detached from the network stack\n')
+	}
 }
 
 // The poll and the ioctls share the card. The ioctls serialise on card_gate, which
@@ -491,12 +517,86 @@ fn card_release() {
 // a scan in progress and keeps the receive ring from filling while nothing scans.
 // Sends no command and never sleeps; a scan that timed out is only flagged here
 // and is aborted by the next ioctl (settle_scan).
+//
+// While the data path is up the poll also reads frames into the card's ring, frees transmit slots
+// whose answers are overdue and keeps an idle association alive; then, with card_lock released,
+// it hands the converted frames to the network stack. An access point that drops us ends the
+// data path here and returns the stack's interface.
 pub fn poll() {
 	if !card_lock.test_and_acquire() { return }
+	mut deliver := false
+	mut dropped := false
+	mut kind := u16(0)
+	mut reason := u16(0)
 	if card_up && !card_busy {
-		if !card_nic.poll_scan() { _ = card_nic.poll_rx() }
+		if card_nic.data.up {
+			_ = card_nic.poll_rx()
+			card_nic.data_tick(devcore.now_ns())
+			if card_nic.data.dropped {
+				dropped = true
+				kind = card_nic.data.drop_kind
+				reason = card_nic.data.drop_reason
+				card_nic.data_stop()
+			} else {
+				deliver = card_nic.eth_pending()
+			}
+		} else if !card_nic.poll_scan() {
+			_ = card_nic.poll_rx()
+		}
 	}
 	card_lock.release()
+	if dropped {
+		C.kprintf(c'iwm: the access point sent %s, reason %llu: the link is down\n',
+			if kind == fc_deauth { c'a deauthentication' } else { c'a disassociation' }, u64(reason))
+		if card_net_attached {
+			card_net_attached = false
+			inet.detach_owned(inet.driver_iwm)
+		}
+	} else if deliver {
+		deliver_frames()
+	}
+}
+
+// Hand the converted frames to the network stack, oldest first. One CPU at a time (the others
+// find card_deliver taken and leave the frames to it). A frame stays in the ring until the stack
+// is done with it, so its bytes cannot be overwritten while the stack reads them: only the poll
+// writes a new slot, and only when the ring has room.
+fn deliver_frames() {
+	if !card_deliver.test_and_acquire() { return }
+	for _ in 0 .. eth_ring_slots {
+		card_lock.acquire()
+		mut frame := unsafe { &u8(nil) }
+		mut flen := u32(0)
+		if card_nic.data.up { frame, flen = card_nic.eth_front() }
+		card_lock.release()
+		if frame == unsafe { nil } { break }
+		taken := inet.receive_owned(inet.driver_iwm, voidptr(frame), u64(flen))
+		card_lock.acquire()
+		card_nic.eth_pop()
+		if taken { card_nic.data.rx_taken++ } else { card_nic.data.rx_refused++ }
+		card_lock.release()
+	}
+	card_deliver.release()
+}
+
+// The stack's transmit callback, called with net_lock held. Never waits for the card: a frame
+// the card cannot take now is refused, and the stack's own retransmission covers it.
+@[export: 'vinix_iwm_send']
+pub fn send(frame voidptr, length u64) i32 {
+	card_lock.acquire()
+	defer { card_lock.release() }
+	if card_busy {
+		card_send_busy++
+		return -11 // an ioctl is using the card
+	}
+	if !card_up || !card_nic.data.up || card_nic.data.dropped { return -100 }
+	if length < 14 || length > 1518 { return -22 }
+	return match card_nic.data_send(unsafe { &u8(frame) }, u32(length)) {
+		.queued { 0 }
+		.no_slot { -11 }
+		.fault { -5 }
+		else { -22 }
+	}
 }
 
 fn card_shutdown(mut dev devcore.Device) {
@@ -613,7 +713,8 @@ fn report_assoc(nic &Nic, result AssocResult) {
 // REFUSAL TEST: the password is not used, the driver authenticates and associates as an open
 // station, logs what the access point says (it should refuse the association), and answers "not
 // supported". WPA2 is not implemented; this proves the join path against a real access point
-// without claiming a connection. Nothing is attached to the network stack yet.
+// without claiming a connection. An open network that accepts the association is finished (see
+// finish_association) and the caller then attaches the network stack (join_finish_net).
 fn join_request(arg voidptr) int {
 	mut data := [104]u8{}
 	defer { unsafe { C.memset(&data[0], 0, 104) } } // the password is never kept
@@ -621,14 +722,85 @@ fn join_request(arg voidptr) int {
 	ssid_len := card_nic.frame_word(unsafe { &data[0] }, 0)
 	pass_len := card_nic.frame_word(unsafe { &data[0] }, 4)
 	if ssid_len == 0 || ssid_len > 32 || pass_len > 63 || (pass_len != 0 && pass_len < 8) { return -22 }
-	return join_by_name(unsafe { &data[8] }, ssid_len, pass_len != 0)
+	return join_by_name(unsafe { &data[8] }, ssid_len, pass_len != 0, true)
+}
+
+// What finishing the association did: each step's outcome, the beacon timing it used, and the
+// state of the data path (frame counters are in `report`).
+fn report_post(nic &Nic) {
+	p := &nic.post
+	b := &nic.beacon
+	C.kprintf(c'iwm: after the association: %llu step(s) run, %llu refused or unanswered, MAC context update %s, %s; beacon %s (interval %llu, DTIM period %llu, count %llu, waited %llu ms); keep-alive %llu s; time quota %s; data path %s\n',
+		u64(p.steps_run), u64(refused_steps(p.failed_mask)),
+		if p.modify { c'sent' } else { c'SKIPPED (join-bare)' },
+		if p.timed { c'with the beacon timing' } else { c'WITHOUT beacon timing' },
+		if b.seen { c'heard' } else { c'NOT heard' }, u64(b.interval), u64(b.dtim_period),
+		u64(b.dtim_count), u64(p.beacon_waited), u64(p.keep_alive_s),
+		if p.quota_skipped { c'not sent (the firmware shares time itself)' } else { c'sent' },
+		if p.up { c'UP' } else { c'NOT started' })
+	for step in u32(1) .. u32(5) {
+		if p.failed_mask & (u32(1) << (step - 1)) != 0 {
+			C.kprintf(c'iwm:   step %llu (%s) was refused or got no answer\n', u64(step), post_step_name(step))
+		}
+	}
+	if p.first_failed != 0 && nic.failure != .none {
+		C.kprintf(c'iwm:   first problem: step %llu (%s): %s\n', u64(p.first_failed),
+			post_step_name(p.first_failed), failure_name(nic.failure))
+	}
+}
+
+// The data path's counters, for the `report` command and a person asking "is it working?". Reads
+// them under the card lock, so a poll cannot change them half way.
+fn report_data() {
+	card_lock.acquire()
+	d := &card_nic.data
+	t := &card_nic.tx
+	C.kprintf(c'iwm: data path %s%s; stack %s; sends refused while the card was busy %llu\n',
+		if d.up { c'UP' } else { c'down' }, if d.dropped { c' (dropped by the access point)' } else { c'' },
+		if card_net_attached { c'attached' } else { c'not attached' }, u64(card_send_busy))
+	C.kprintf(c'iwm:   transmit: %llu queued, %llu answered (%llu acknowledged, %llu failed), %llu reaped unanswered, %llu keep-alive, refused: %llu no slot, %llu too short, %llu too big, %llu wrong source, %llu not up\n',
+		u64(d.tx_queued), u64(t.answered), u64(t.acked), u64(t.failed), u64(d.tx_reaped), u64(d.tx_keepalive),
+		u64(d.tx_no_slot), u64(d.tx_short), u64(d.tx_oversize), u64(d.tx_source), u64(d.tx_not_up))
+	C.kprintf(c'iwm:   receive: %llu notification(s), %llu converted, %llu taken by the stack, %llu refused by it, %llu duplicates, %llu ring full, %llu too short, %llu flagged bad, %llu beacons, %llu control, %llu other management\n',
+		u64(d.rx_frames), u64(d.rx_queued), u64(d.rx_taken), u64(d.rx_refused), u64(d.rx_duplicate),
+		u64(d.rx_ring_full), u64(d.rx_short), u64(d.rx_status), u64(d.rx_beacons), u64(d.rx_ctrl),
+		u64(d.rx_mgmt_other))
+	mut set_aside := u32(0)
+	for i in 1 .. rx_drop_kinds { set_aside += d.rx_drop[i] }
+	C.kprintf(c'iwm:   %llu data frame(s) set aside by the converter; by reason:', u64(set_aside))
+	for i in 1 .. rx_drop_kinds {
+		if d.rx_drop[i] != 0 { C.kprintf(c' %s %llu', rx_drop_name(unsafe { RxDrop(i) }), u64(d.rx_drop[i])) }
+	}
+	C.kprintf(c'\n')
+	card_lock.release()
+}
+
+// Attach to the network stack after a successful join, outside the card's claim: attaching starts
+// DHCP, whose first frame comes straight back into send(), which must find the card free.
+fn join_finish_net() {
+	if !card_attach_pending { return }
+	card_attach_pending = false
+	previous := inet.owner()
+	if previous != inet.driver_none {
+		C.kprintf(c'iwm: the network stack is held by driver %llu: taking it over\n', u64(previous))
+	}
+	if inet.attach(unsafe { &card_nic.mac }, inet.driver_iwm) {
+		card_net_attached = true
+		inet.set_link(inet.driver_iwm, true)
+		C.kprintf(c'iwm: attached to the network stack, link up, waiting for a DHCP lease\n')
+	} else {
+		C.kprintf(c'iwm: the network stack refused the interface; the association is kept but nothing can use it\n')
+		card_lock.acquire()
+		card_nic.data_stop()
+		card_lock.release()
+	}
 }
 
 // The join itself, for a request from the ioctl (a password was supplied: `with_password`) or from
 // a line written to the device (`refusal-test NAME` says so by name). The password is never used.
 // The request is refused, by name in the log, when the network's security is not what the caller
 // declared: an open network is joined, a secured one is only ever given the refusal test.
-fn join_by_name(ssid &u8, ssid_len u32, with_password bool) int {
+fn join_by_name(ssid &u8, ssid_len u32, with_password bool, modify bool) int {
 	if !card_up || !card_radio { return -100 }
 	if card_nic.scan.active { return -16 }
 	mut found := -1
@@ -675,6 +847,15 @@ fn join_by_name(ssid &u8, ssid_len u32, with_password bool) int {
 		}
 		return -95
 	}
+	if result == .associated {
+		// Tell the firmware it is associated, set the power and multicast state, and start the
+		// data path. The stack is attached by the caller once the card has been let go.
+		ok := card_nic.finish_association(&card_join_net, modify)
+		report_post(&card_nic)
+		if !ok { return -5 }
+		card_attach_pending = true
+		return 0
+	}
 	return match result {
 		.associated { 0 }
 		.auth_unanswered, .assoc_unanswered, .auth_not_acked, .assoc_not_acked { -110 }
@@ -715,9 +896,13 @@ fn (mut d WifiNode) write(_ voidptr, buf voidptr, _ u64, count u64) ?i64 {
 	unsafe { C.memcpy(&text[0], buf, count) }
 	command, start, length := parse_join_command(unsafe { &text[0] }, u32(count))
 	if command == .invalid {
-		C.kprintf(c'iwm: write to /dev/wlan0 refused: expected "join NAME" (open network) or "refusal-test NAME" (secured), one line\n')
+		C.kprintf(c'iwm: write to /dev/wlan0 refused: expected "join NAME" (open network), "join-bare NAME", "refusal-test NAME" (secured) or "report", one line\n')
 		errno.set(errno.einval)
 		return none
+	}
+	if command == .report {
+		report_data()
+		return i64(count)
 	}
 	acpisync.acquire(card_gate, 0xffff)
 	defer { acpisync.signal(card_gate) }
@@ -726,9 +911,13 @@ fn (mut d WifiNode) write(_ voidptr, buf voidptr, _ u64, count u64) ?i64 {
 		return none
 	}
 	card_claim()
-	defer { card_release() }
+	// The card is let go before the stack is attached (see join_finish_net).
+	defer {
+		card_release()
+		join_finish_net()
+	}
 	if card_up { _ = card_nic.settle_scan() }
-	result := join_by_name(unsafe { &text[start] }, length, command == .refusal_test)
+	result := join_by_name(unsafe { &text[start] }, length, command == .refusal_test, command != .open_bare)
 	if result < 0 {
 		errno.set(u64(-result))
 		return none
@@ -760,15 +949,18 @@ fn (mut d WifiNode) ioctl(handle voidptr, request u64, arg voidptr) ?int {
 		return none
 	}
 	card_claim()
-	defer { card_release() }
+	defer {
+		card_release()
+		join_finish_net()
+	}
 	// A scan the poll found out of time is stopped here, where commands may sleep.
 	if card_up { _ = card_nic.settle_scan() }
 	mut result := 0
 	match request {
 		0x5700 {
 			mut data := [256]u8{}
-			card_nic.pack_wlan_status(WlanView{ firmware_missing: card_fw_missing, radio: card_radio },
-				unsafe { &data[0] })
+			card_nic.pack_wlan_status(WlanView{ firmware_missing: card_fw_missing, radio: card_radio,
+				connected: card_nic.data.up && !card_nic.data.dropped }, unsafe { &data[0] })
 			if !usercopy.copy_to_user(u64(arg), unsafe { &data[0] }, 256) { result = -14 }
 		}
 		0x5702 {
@@ -797,7 +989,9 @@ fn (mut d WifiNode) ioctl(handle voidptr, request u64, arg voidptr) ?int {
 		0x5706 {
 			if !card_up || !card_radio {
 				result = -100
-			} else if card_nic.scan.active {
+			} else if card_nic.scan.active || card_nic.data.up {
+				// A scan would leave the channel the link is on, and the desktop allows scanning
+				// while connected: the driver refuses by name rather than dropping the link.
 				result = -16
 			} else if !card_nic.start_scan() {
 				result = if card_nic.failure.path_broken() { -5 } else { -11 }

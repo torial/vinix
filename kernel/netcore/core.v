@@ -631,6 +631,7 @@ fn C.vinix_rtl8169_send(arg voidptr, arg_2 u64) i32
 fn C.vinix_ath10k_send(arg voidptr, arg_2 u64) i32
 fn C.vinix_usb_ecm_send(arg voidptr, arg_2 u64) i32
 fn C.vinix_linuxkpi_network_send(arg voidptr, arg_2 u64) i32
+fn C.vinix_iwm_send(arg voidptr, arg_2 u64) i32
 fn C.vinix_ip_randomid() u16
 fn C.vinix_pick_port(first u16, last u16, taken Vinix_port_taken_fn, context voidptr) u16
 fn C.vinix_virtio_net_send(arg voidptr, arg_2 u64) i32
@@ -664,6 +665,7 @@ pub const driver_ath10k = 5
 pub const driver_usb_ecm = 6
 pub const driver_linuxkpi = 7
 pub const driver_i219 = 8
+pub const driver_iwm = 9
 
 @[export: 'vinix_net_owner']
 pub fn vinix_net_owner() i32 { return if net_link_attached != 0 { net_active_driver } else { driver_none } }
@@ -690,6 +692,7 @@ pub fn driver_send(driver i32) Driver_send_fn {
 			driver_ath10k { return C.vinix_ath10k_send }
 			driver_usb_ecm { return C.vinix_usb_ecm_send }
 			driver_linuxkpi { return C.vinix_linuxkpi_network_send }
+			driver_iwm { return C.vinix_iwm_send }
 			else {
 				return Driver_send_fn(nil)
 			}
@@ -1442,7 +1445,7 @@ pub fn vinix_net_attach(mac &u8, driver i32) i32 {
 		// Physical drivers report carrier after PHY negotiation or Wi-Fi
 		// authorization. DHCP waits until that event.
 		if driver != driver_rtl8169 && driver != driver_ath10k && driver != driver_usb_ecm
-			&& driver != driver_linuxkpi && driver != driver_i219 {
+			&& driver != driver_linuxkpi && driver != driver_i219 && driver != driver_iwm {
 			C.netif_set_link_up(&net_physical_netif)
 		}
 		C.netif_set_up(&net_physical_netif)

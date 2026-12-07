@@ -21,6 +21,7 @@ pub const wlan_chip_id = u32(0x7260) // status offset 8; the desktop names the a
 pub const wlan_state_chip = u32(1) // no firmware: there is nothing to run
 pub const wlan_state_booting = u32(2)
 pub const wlan_state_ready = u32(3)
+pub const wlan_state_connected = u32(5)
 pub const wlan_state_fault = u32(6)
 
 // What the glue knows that the Nic does not.
@@ -28,6 +29,7 @@ pub struct WlanView {
 pub:
 	firmware_missing bool // the microcode image was not found or not usable
 	radio            bool // the radio is switched on (the card is up)
+	connected        bool // associated, and the data path is up and has not been dropped
 }
 
 // A failure that says the scan went wrong, not the card: the card is still up and
@@ -41,6 +43,7 @@ pub fn (n &Nic) wlan_state(v WlanView) u32 {
 	if v.firmware_missing { return wlan_state_chip }
 	if n.failure != .none && !n.failure.belongs_to_one_scan() { return wlan_state_fault }
 	if !v.radio || n.radio_blocked { return wlan_state_ready } // initialised, radio switched off (by the user or the hardware switch)
+	if v.connected { return wlan_state_connected }
 	if n.stage != .configured && n.stage != .scanned { return wlan_state_booting }
 	return wlan_state_ready
 }
@@ -80,8 +83,8 @@ pub fn (n &Nic) pack_wlan_status(v WlanView, data &u8) {
 	store_word(data, 164, if n.scan.active { u32(1) } else { u32(0) })
 	store_word(data, 168, n.wlan_listed())
 	store_word(data, 172, u32(n.wlan_scan_error()))
-	store_word(data, 176, 0) // no station: nothing is joined
-	store_word(data, 180, 0) // no link
+	store_word(data, 176, 0) // the station phase is the Qualcomm card's; this driver reports none
+	store_word(data, 180, if v.connected && v.radio { u32(1) } else { u32(0) }) // link
 	store_word(data, 184, n.commands_sent)
 	store_word(data, 188, n.scan.mpdu_seen)
 	store_word(data, 192, n.scan.accepted)
@@ -153,7 +156,9 @@ fn (n &Nic) assoc_code() u32 {
 pub enum JoinCommand {
 	invalid
 	open         // "join NAME": an open network
+	open_bare    // "join-bare NAME": the same, without the MAC context update after the association
 	refusal_test // "refusal-test NAME": a secured network, sent an open exchange to see it refused
+	report       // "report": write the data path's counters to /proc/bootlog (no name)
 }
 
 fn text_starts_with(text &u8, len u32, word string) bool {
@@ -173,9 +178,15 @@ pub fn parse_join_command(text &u8, len u32) (JoinCommand, u32, u32) {
 	for end > 0 && (unsafe { text[end - 1] } == 0x0a || unsafe { text[end - 1] } == 0x0d) { end-- }
 	mut command := JoinCommand.invalid
 	mut start := u32(0)
+	if end == 6 && text_starts_with(text, end, 'report') {
+		return .report, 0, 0
+	}
 	if text_starts_with(text, end, 'join ') {
 		command = .open
 		start = 5
+	} else if text_starts_with(text, end, 'join-bare ') {
+		command = .open_bare
+		start = 10
 	} else if text_starts_with(text, end, 'refusal-test ') {
 		command = .refusal_test
 		start = 13
