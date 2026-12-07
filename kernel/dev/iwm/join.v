@@ -17,7 +17,7 @@
 //   - Fill in the access point's own EDCA, short-preamble and short-slot settings: it uses the
 //     standard's default EDCA set, long preamble and long slots, which every access point
 //     accepts.
-// Steps that depend on the one before them (channel, MAC context, binding, station) stop the
+// Steps that depend on the one before them (queues, channel, MAC context, binding, station) stop the
 // sequence at the first refusal. The time event only protects the association from the
 // firmware wandering off the channel, so its refusal is recorded and the join goes on.
 module iwm
@@ -185,6 +185,16 @@ fn (mut n Nic) join_step(ok bool) bool {
 	return false
 }
 
+// The four station queues (5 to 8, one per access category), each fed by its own FIFO and
+// named for station 0, as the reference's iwm_init_hw does before it authenticates. Stops at
+// the first one the firmware refuses.
+fn (mut n Nic) enable_station_queues() bool {
+	for ac in 0 .. 4 {
+		if !n.enable_tx_queue(bss_sta_id, dqa_min_mgmt_queue + u32(ac), tid_non_qos, edca_fifo[ac]) { return false }
+	}
+	return true
+}
+
 fn (mut n Nic) add_bss_binding() bool {
 	mut body := binding_cmd(fw_ctxt_action_add)
 	if !n.send_cmd(cmd_binding, &body[0], binding_cmd_bytes) { return false }
@@ -223,7 +233,7 @@ fn (mut n Nic) protect_session(net &Network) bool {
 }
 
 // Give the firmware what it needs to talk to `net`. Returns true when the station for the
-// access point exists (steps 1 to 4 succeeded; `n.join.complete`), false when the request was
+// access point exists (steps 1 to 5 succeeded; `n.join.complete`), false when the request was
 // turned away (`n.join.refused`), a step was refused (`n.join.first_failed`) or the command
 // path is gone (`n.failure`). A refused request sends nothing and touches nothing else.
 pub fn (mut n Nic) join_contexts(net &Network) bool {
@@ -235,15 +245,17 @@ pub fn (mut n Nic) join_contexts(net &Network) bool {
 		return n.join_refuse(.join_target_invalid)
 	}
 	n.join = JoinReport{}
-	if !n.join_step(n.send_phy_context(bss_phy_context, fw_ctxt_action_modify, u8(net.channel))) { return false } // 1
-	// From here the firmware may hold a MAC context, whatever it answers.
+	// From the first command on, the firmware may hold state (a queue, a MAC context),
+	// whatever it answers: a second join needs the image restarted.
 	n.join_active = true
+	if !n.join_step(n.enable_station_queues()) { return false } // 1
+	if !n.join_step(n.send_phy_context(bss_phy_context, fw_ctxt_action_modify, u8(net.channel))) { return false } // 2
 	mut mac := mac_context_cmd(n.mac, net, fw_ctxt_action_add)
-	if !n.join_step(n.send_cmd(cmd_mac_context, &mac[0], mac_context_cmd_bytes)) { return false } // 2
-	if !n.join_step(n.add_bss_binding()) { return false } // 3
-	if !n.join_step(n.add_ap_station(net)) { return false } // 4
+	if !n.join_step(n.send_cmd(cmd_mac_context, &mac[0], mac_context_cmd_bytes)) { return false } // 3
+	if !n.join_step(n.add_bss_binding()) { return false } // 4
+	if !n.join_step(n.add_ap_station(net)) { return false } // 5
 	n.join.complete = true
-	_ = n.join_step(n.protect_session(net)) // 5: advisory, see the header
+	_ = n.join_step(n.protect_session(net)) // 6: advisory, see the header
 	// The time event's refusal is recorded; only a dead command path ends the join here.
 	return !n.failure.path_broken()
 }
@@ -251,11 +263,12 @@ pub fn (mut n Nic) join_contexts(net &Network) bool {
 // Names for the report, in step order.
 pub fn join_step_name(step u32) &char {
 	return match step {
-		1 { c'PHY context channel' }
-		2 { c'MAC context' }
-		3 { c'binding' }
-		4 { c'access point station' }
-		5 { c'protecting time event' }
+		1 { c'station TX queues' }
+		2 { c'PHY context channel' }
+		3 { c'MAC context' }
+		4 { c'binding' }
+		5 { c'access point station' }
+		6 { c'protecting time event' }
 		else { c'unknown step' }
 	}
 }

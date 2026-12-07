@@ -38,20 +38,25 @@ fn (mut n Nic) config_step(ok bool) bool {
 }
 
 fn (mut n Nic) enable_aux_queue() bool {
-	// The write pointer for the queue starts at slot 0, written with the card
-	// awake, then the firmware is asked to set the queue up (DQA layout).
+	return n.enable_tx_queue(aux_sta_id, aux_queue_dqa, max_tid_count, tx_fifo_mcast)
+}
+
+// Ask the firmware to set up one transmit queue (DQA layout) the way the reference's
+// iwm_enable_txq does: the write pointer starts at slot 0, written with the card awake, then
+// SCD_QUEUE_CFG names the station, the queue, the FIFO it feeds and the window.
+fn (mut n Nic) enable_tx_queue(sta_id u8, queue u32, tid u8, fifo u8) bool {
 	if !n.nic_lock() { return n.fail(.nic_lock_timeout) }
-	n.wr(hbus_targ_wrptr, (aux_queue_dqa << 8) | 0)
+	n.wr(hbus_targ_wrptr, (queue << 8) | 0)
 	n.nic_unlock()
 	mut body := [12]u8{}
 	unsafe {
 		body[0] = 0 // token
-		body[1] = aux_sta_id
-		body[2] = max_tid_count
-		body[3] = u8(aux_queue_dqa)
+		body[1] = sta_id
+		body[2] = tid
+		body[3] = u8(queue)
 		body[4] = 1 // enable
 		body[5] = 0 // aggregate
-		body[6] = tx_fifo_mcast
+		body[6] = fifo
 		body[7] = u8(frame_limit)
 	}
 	return n.send_cmd(cmd_scd_queue_cfg, &body[0], 12)

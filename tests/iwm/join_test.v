@@ -70,9 +70,9 @@ fn test_ack_rates_follow_the_reference_for_the_access_points_people_have() {
 
 fn test_the_join_contexts_are_added_in_the_reference_order() {
 	mut rig, before := joined_rig()
-	assert rig.card.commands[before..] == [cmd_phy_context, cmd_mac_context, cmd_binding, cmd_add_sta, cmd_time_event]
+	assert rig.card.commands[before..] == [cmd_scd_queue_cfg, cmd_scd_queue_cfg, cmd_scd_queue_cfg, cmd_scd_queue_cfg, cmd_phy_context, cmd_mac_context, cmd_binding, cmd_add_sta, cmd_time_event]
 	j := rig.nic.join
-	assert j.steps_run == 5 && j.failed_mask == 0 && j.first_failed == 0 && j.complete
+	assert j.steps_run == 6 && j.failed_mask == 0 && j.first_failed == 0 && j.complete
 	assert j.refused == .none
 	assert rig.nic.join_active && rig.nic.failure == .none && rig.nic.stage == .configured
 	assert rig.card.mac_ctx && rig.card.binding && rig.card.ap_sta && rig.card.time_event
@@ -82,7 +82,7 @@ fn test_the_join_contexts_are_added_in_the_reference_order() {
 
 fn test_the_phy_context_moves_to_the_access_points_channel() {
 	rig, before := joined_rig()
-	b := rig.card.bodies[before]
+	b := rig.card.bodies[before + 4]
 	assert b.len == 36
 	assert w32(b, 0) == 0 // PHY context 0, colour 0
 	assert w32(b, 4) == 2 // action MODIFY
@@ -91,7 +91,7 @@ fn test_the_phy_context_moves_to_the_access_points_channel() {
 
 fn test_the_mac_context_has_the_reference_fields() {
 	rig, before := joined_rig()
-	b := rig.card.bodies[before + 1]
+	b := rig.card.bodies[before + 5]
 	assert b.len == 148
 	assert w32(b, 0) == 0 && w32(b, 4) == 1 // MAC 0, action ADD
 	assert w32(b, 8) == 5 && w32(b, 12) == 0 // BSS station, TSF A
@@ -120,7 +120,7 @@ fn test_the_mac_context_has_the_reference_fields() {
 
 fn test_the_binding_names_the_mac_and_the_phy_context_and_nothing_else() {
 	rig, before := joined_rig()
-	b := rig.card.bodies[before + 2]
+	b := rig.card.bodies[before + 6]
 	assert b.len == 24 // version 1: no LMAC id
 	assert w32(b, 0) == 0 && w32(b, 4) == 1
 	assert w32(b, 8) == 0 // macs[0]: MAC 0
@@ -130,7 +130,7 @@ fn test_the_binding_names_the_mac_and_the_phy_context_and_nothing_else() {
 
 fn test_the_access_point_station_has_the_reference_fields() {
 	rig, before := joined_rig()
-	b := rig.card.bodies[before + 3]
+	b := rig.card.bodies[before + 7]
 	assert b.len == 44
 	assert b[0] == 0 // add, not modify
 	assert w16(b, 2) == 0xffff // no aggregation sessions
@@ -143,7 +143,7 @@ fn test_the_access_point_station_has_the_reference_fields() {
 
 fn test_the_time_event_protects_two_beacon_intervals() {
 	rig, before := joined_rig()
-	b := rig.card.bodies[before + 4]
+	b := rig.card.bodies[before + 8]
 	assert b.len == 36
 	assert w32(b, 0) == 0 && w32(b, 4) == 1 && w32(b, 8) == 0 // MAC 0, ADD, BSS-station association
 	assert w32(b, 12) == 0 // apply now
@@ -161,7 +161,7 @@ fn test_an_access_point_that_does_not_say_its_interval_gets_a_second_not_zero() 
 	before := rig.card.commands.len
 	net := ap_net(1, 3, typical_rates, 0)
 	assert rig.nic.join_contexts(&net)
-	b := rig.card.bodies[before + 4]
+	b := rig.card.bodies[before + 8]
 	assert w32(b, 28) == 1024 && w32(b, 16) == 0
 }
 
@@ -216,7 +216,7 @@ fn test_a_second_join_is_turned_away_and_does_not_touch_the_first_ones_report() 
 	assert !rig.nic.join_contexts(&other)
 	assert rig.nic.join.refused == .join_already_active
 	assert rig.card.commands.len == n // nothing sent
-	assert rig.nic.join.complete && rig.nic.join.steps_run == 5 // the first join's report is intact
+	assert rig.nic.join.complete && rig.nic.join.steps_run == 6 // the first join's report is intact
 	assert rig.card.phy_channel[0] == 6
 	_ = before
 }
@@ -241,12 +241,14 @@ fn test_restarting_the_image_clears_the_join_so_another_network_can_be_joined() 
 // ---- what the firmware may answer ---------------------------------------------------
 
 fn test_a_refused_step_stops_the_chain_and_is_a_report_not_a_card_fault() {
-	// code the card refuses, the step that is then the first failure, steps sent
+	// code the card refuses, the step that is then the first failure, commands the card saw
+	// (the four queue commands come first; the first refused one ends the chain)
 	cases := [
-		[int(cmd_phy_context), 1, 1],
-		[int(cmd_mac_context), 2, 2],
-		[int(cmd_binding), 3, 3],
-		[int(cmd_add_sta), 4, 4],
+		[int(cmd_scd_queue_cfg), 1, 1],
+		[int(cmd_phy_context), 2, 5],
+		[int(cmd_mac_context), 3, 6],
+		[int(cmd_binding), 4, 7],
+		[int(cmd_add_sta), 5, 8],
 	]
 	for c in cases {
 		mut rig := configured_rig()
@@ -257,12 +259,12 @@ fn test_a_refused_step_stops_the_chain_and_is_a_report_not_a_card_fault() {
 		j := rig.nic.join
 		assert j.first_failed == u32(c[1]) && j.first_failure == .command_failed
 		assert j.failed_mask == u32(1) << u32(c[1] - 1)
-		assert j.steps_run == u32(c[2]) && !j.complete
+		assert j.steps_run == u32(c[1]) && !j.complete
 		assert rig.card.commands.len - before == c[2], 'step ${c[1]} sent ${rig.card.commands.len - before}'
 		assert rig.nic.failure == .none // the card still answers; it is not a fault
-		// A refused MAC context or later leaves something the firmware may hold: the join is
+		// Once any command has gone out the firmware may hold state: the join is
 		// marked active so that the caller restarts the image rather than adding it twice.
-		assert rig.nic.join_active == (c[1] >= 2)
+		assert rig.nic.join_active
 		clean(rig)
 	}
 }
@@ -273,7 +275,7 @@ fn test_a_binding_answer_that_carries_no_status_is_not_read_as_success() {
 	rig.card.binding_short = true
 	net := ap_net(6, 7, typical_rates, 100)
 	assert !rig.nic.join_contexts(&net)
-	assert rig.nic.join.first_failed == 3 && rig.nic.join.first_failure == .response_malformed
+	assert rig.nic.join.first_failed == 4 && rig.nic.join.first_failure == .response_malformed
 	assert !rig.nic.join.complete
 }
 
@@ -282,7 +284,7 @@ fn test_a_binding_status_other_than_zero_is_a_refusal_and_is_kept() {
 	rig.card.binding_status = 3
 	net := ap_net(6, 7, typical_rates, 100)
 	assert !rig.nic.join_contexts(&net)
-	assert rig.nic.join.first_failed == 3 && rig.nic.join.binding_status == 3
+	assert rig.nic.join.first_failed == 4 && rig.nic.join.binding_status == 3
 }
 
 fn test_a_station_status_other_than_success_is_a_refusal_and_is_kept() {
@@ -290,7 +292,7 @@ fn test_a_station_status_other_than_success_is_a_refusal_and_is_kept() {
 	rig.card.add_sta_status = 2
 	net := ap_net(6, 7, typical_rates, 100)
 	assert !rig.nic.join_contexts(&net)
-	assert rig.nic.join.first_failed == 4 && rig.nic.join.add_sta_status == 2 && !rig.nic.join.complete
+	assert rig.nic.join.first_failed == 5 && rig.nic.join.add_sta_status == 2 && !rig.nic.join.complete
 }
 
 fn test_a_refused_time_event_is_recorded_and_the_join_goes_on() {
@@ -303,7 +305,7 @@ fn test_a_refused_time_event_is_recorded_and_the_join_goes_on() {
 		net := ap_net(6, 7, typical_rates, 100)
 		assert rig.nic.join_contexts(&net)
 		j := rig.nic.join
-		assert j.complete && j.steps_run == 5 && j.first_failed == 5 && j.failed_mask == 0x10
+		assert j.complete && j.steps_run == 6 && j.first_failed == 6 && j.failed_mask == 0x20
 		assert j.te_status == status && j.te_len == 16 && j.te_unique == 1
 		assert rig.nic.failure == .none
 	}
@@ -311,7 +313,7 @@ fn test_a_refused_time_event_is_recorded_and_the_join_goes_on() {
 	rig.card.fail_code = cmd_time_event
 	net := ap_net(6, 7, typical_rates, 100)
 	assert rig.nic.join_contexts(&net)
-	assert rig.nic.join.complete && rig.nic.join.first_failed == 5 && rig.nic.join.te_len == 0
+	assert rig.nic.join.complete && rig.nic.join.first_failed == 6 && rig.nic.join.te_len == 0
 }
 
 fn test_a_time_event_answer_that_is_too_short_is_malformed_and_its_words_are_not_read() {
@@ -321,7 +323,7 @@ fn test_a_time_event_answer_that_is_too_short_is_malformed_and_its_words_are_not
 	net := ap_net(6, 7, typical_rates, 100)
 	assert rig.nic.join_contexts(&net)
 	j := rig.nic.join
-	assert j.first_failed == 5 && j.first_failure == .response_malformed
+	assert j.first_failed == 6 && j.first_failure == .response_malformed
 	assert j.te_len == 8 && j.te_status == 0 // nothing was read out of an answer that was not whole
 }
 
@@ -349,4 +351,19 @@ fn test_the_card_model_refuses_the_chain_out_of_order() {
 	rig.nic.failure = .none
 	mut te := protect_session_cmd(&net)
 	assert !rig.nic.send_cmd(cmd_time_event, &te[0], time_event_cmd_bytes) // no station
+}
+
+fn test_each_station_queue_is_enabled_for_station_zero_with_its_own_fifo() {
+	rig, before := joined_rig()
+	// queue, FIFO: best effort 1, background 0, video 2, voice 3
+	want := [[5, 1], [6, 0], [7, 2], [8, 3]]
+	for i, w in want {
+		b := rig.card.bodies[before + i]
+		assert b.len == 12
+		assert b[0] == 0 && b[1] == 0 && b[2] == 0, 'queue ${w[0]}: token, station, TID'
+		assert b[3] == u8(w[0]) && b[4] == 1 && b[5] == 0, 'queue ${w[0]}: queue, enable, aggregate'
+		assert b[6] == u8(w[1]), 'queue ${w[0]}: FIFO ${b[6]}, wanted ${w[1]}'
+		assert b[7] == 64 && w32(b, 8) == 0 // the reference's frame limit; no starting sequence number
+	}
+	assert rig.card.station_queues == 0x1e0
 }

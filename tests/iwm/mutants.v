@@ -106,6 +106,10 @@ const mutants = [
 	Mutant{'a channel outside 1 to 14 is joined', 'join.v', 'if net.channel < 1 || net.channel > 14 || !mac_plausible(net.bssid) {', 'if !mac_plausible(net.bssid) {'},
 	Mutant{'a join is accepted while a scan runs', 'join.v', 'if (n.stage != .configured && n.stage != .scanned) || n.scan.active {', 'if (n.stage != .configured && n.stage != .scanned) {'},
 	Mutant{'the access point station is given the auxiliary station\'s id', 'join.v', 'p[16] = bss_sta_id', 'p[16] = 1'},
+	Mutant{'a station queue gets the FIFO of its number, not of its access category', 'join.v', 'tid_non_qos, edca_fifo[ac]) { return false }', 'tid_non_qos, u8(ac)) { return false }'},
+	Mutant{'a station queue is enabled for the auxiliary station', 'join.v', 'n.enable_tx_queue(bss_sta_id, dqa_min_mgmt_queue', 'n.enable_tx_queue(aux_sta_id, dqa_min_mgmt_queue'},
+	Mutant{'only the first station queue is enabled', 'join.v', 'for ac in 0 .. 4 {\n\t\tif !n.enable_tx_queue', 'for ac in 0 .. 1 {\n\t\tif !n.enable_tx_queue'},
+	Mutant{'a station queue is enabled without first setting its write pointer', 'config.v', '\tn.wr(hbus_targ_wrptr, (queue << 8) | 0)\n', '\tn.wr(hbus_targ_wrptr, (aux_queue_dqa << 8) | 0)\n'},
 ]
 
 fn run_suite(root string, work string, mutate Mutant) (int, string) {

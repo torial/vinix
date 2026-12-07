@@ -943,24 +943,24 @@ that line changes or disappears, this part is reverted before anything else is l
 ### Join contexts: implemented against the model (2026-12-06; branch `vaio-join`; not run on silicon)
 
 `kernel/dev/iwm/join.v` gives the firmware what it needs to talk to one access point, in the reference's order
-(`iwm_auth`): (1) PHY context 0 MODIFY to the access point's channel, (2) MAC context ADD, (3) binding ADD,
-(4) station ADD for the access point (station 0, queues 5 to 8), (5) a protecting time event (two beacon intervals).
+(`iwm_init_hw` for the queues, `iwm_auth` for the rest): (1) the four station TX queues (5 to 8) enabled with `SCD_QUEUE_CFG`, (2) PHY context 0 MODIFY to the access point's channel, (3) MAC context ADD, (4) binding ADD,
+(5) station ADD for the access point (station 0, queues 5 to 8), (6) a protecting time event (two beacon intervals).
 `Nic.join_contexts(&Network)` runs them and fills `Nic.join` (`JoinReport`: steps run, failed mask, first failure, the raw
 answers). The five commands are built by functions that read only their arguments (`mac_context_cmd`, `binding_cmd`,
 `ap_station_cmd`, `protect_session_cmd`, `ack_rate_masks`), so a test reads each field back at the offset the
 reference gives it. The tests type those offsets and the expected bytes from the reference structures, not from the
-driver's constants (`tests/iwm/join_test.v`, 20 tests); 16 mutants cover the join code (`tests/iwm/mutants.v`).
+driver's constants (`tests/iwm/join_test.v`, 21 tests); 20 mutants cover the join code (`tests/iwm/mutants.v`).
 
 Decisions that a hardware result can overturn:
-- **Order and stop rule.** Steps 1 to 4 each depend on the one before; the sequence stops at the first refusal. The time
-  event only keeps the firmware on the channel, so its refusal is recorded (`failed_mask` bit 5) and the join still counts
+- **Order and stop rule.** Steps 1 to 5 each depend on the one before; the sequence stops at the first refusal. The time
+  event only keeps the firmware on the channel, so its refusal is recorded (`failed_mask` bit 6) and the join still counts
   as complete (`JoinReport.complete`). Whether the firmware really needs the order the model insists on is not known.
 - **A refusal is a report, not a card fault.** A step the firmware answers with its failure flag, or with a bad status, is
   recorded in `Nic.join` and the card's own `failure` is cleared, so `/dev/wlan0` does not report a fault for it. A card that
   stops answering (`command_timeout`, `hardware_error`, `nic_lock_timeout`) stays a fault.
 - **No teardown.** Nothing here removes a context. The recovery for a failed or finished join is the radio restart that already
-  boots the image again (`configure_regular` clears `join` and `join_active`). `join_active` turns on just before the MAC
-  context is sent, even if it is refused, because the firmware may hold it; a second join is refused by name
+  boots the image again (`configure_regular` clears `join` and `join_active`). `join_active` turns on just before the first
+  command is sent, even if it is refused, because the firmware may hold a queue or context; a second join is refused by name
   (`join_already_active`) until the image is restarted.
 - **Answer polarity, kept raw.** The binding answer is a status where 0 is success; an answer too short to hold a status is
   `response_malformed`, never a zero. The time event's status is accepted at 0 as in the reference, but the header comment of the

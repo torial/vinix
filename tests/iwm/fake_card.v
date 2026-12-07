@@ -108,6 +108,8 @@ mut:
 	// time event) is the reference driver's; that the firmware insists on it is NOT established.
 	phy_channel     [3]u8 // channel each PHY context was last given
 	phy_modified    int   // PHY context MODIFY commands accepted
+	station_queues  u32   // bit per station queue (5 to 8) SCD_QUEUE_CFG enabled
+	wrptr_seen      u32   // bit per queue whose write pointer the host has written (the reference does so before SCD_QUEUE_CFG)
 	mac_ctx         bool  // the BSS MAC context was added
 	mac_ctx_bssid   []u8
 	binding         bool
@@ -383,6 +385,7 @@ fn (mut c FakeCard) doorbell(value u32) {
 		c.reject('doorbell for queue ${q}')
 		return
 	}
+	c.wrptr_seen |= u32(1) << q
 	if end == c.q_next[q] { return } // setting the pointer to where it already is
 	if !c.nic_awake {
 		c.reject('doorbell while the NIC was allowed to sleep')
@@ -615,9 +618,21 @@ fn (mut c FakeCard) respond(code u8, group u8, idx u8, q u8, body []u8) {
 			c.answer(code, idx, q, if ok { flags } else { flags | cmd_flag_failed }, [])
 		}
 		cmd_scd_queue_cfg {
-			ok := c.dqa_enabled && body.len == 12 && body[1] == aux_sta_id && body[3] == u8(aux_queue_dqa) &&
-				body[4] == 1
-			if ok { c.aux_enabled = true }
+			// token 0, station 1, tid 2, queue 3, enable 4, aggregate 5, FIFO 6, window 7.
+			mut ok := c.dqa_enabled && body.len == 12 && body[4] == 1
+			if ok && body[3] == u8(aux_queue_dqa) {
+				ok = body[1] == aux_sta_id
+				if ok { c.aux_enabled = true }
+			} else if ok && body[3] >= 5 && body[3] <= 8 {
+				// A station queue: station 0, TID 0, not aggregated, and the FIFO of its access
+				// category (queue 5 best effort 1, 6 background 0, 7 video 2, 8 voice 3).
+				fifos := [u8(1), 0, 2, 3]
+				ok = body[1] == 0 && body[2] == 0 && body[5] == 0 && body[6] == fifos[int(body[3]) - 5] && body[7] != 0
+				ok = ok && c.wrptr_seen & (u32(1) << body[3]) != 0
+				if ok { c.station_queues |= u32(1) << body[3] }
+			} else {
+				ok = false
+			}
 			c.answer(code, idx, q, if ok { flags } else { flags | cmd_flag_failed }, [])
 		}
 		cmd_add_sta {
@@ -890,7 +905,7 @@ fn new_rig() &Rig {
 // ADD_STA for the access point (station 0): add, the BSS MAC context's id, the address the
 // MAC context named, the four access-category queues, and a binding to hang it on.
 fn (mut c FakeCard) respond_ap_station(code u8, idx u8, q u8, flags u8, body []u8) {
-	mut ok := c.mac_ctx && c.binding && !c.ap_sta && body[0] == 0 && body[4] == 0
+	mut ok := c.mac_ctx && c.binding && !c.ap_sta && body[0] == 0 && body[4] == 0 && c.station_queues == 0x1e0
 	if ok { for i in 0 .. 6 { if body[8 + i] != c.mac_ctx_bssid[i] { ok = false } } }
 	// tfd_queue_msk at 40: queues 5 to 8; tid_disable_tx at 2.
 	ok = ok && (u32(body[40]) | u32(body[41]) << 8 | u32(body[42]) << 16 | u32(body[43]) << 24) == 0x1e0

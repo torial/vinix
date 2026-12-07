@@ -441,6 +441,7 @@ const te_notif_host_event_start = u16(1) << 0
 const te_notif_host_event_end = u16(1) << 1
 const te_start_immediately = u16(1) << 11
 const max_macs_in_binding = 3
+const tid_non_qos = u8(0) // the TID the reference gives a station queue that carries no QoS traffic
 // The four EDCA access categories in the order the reference lists them (best effort,
 // background, video, voice) and the transmit FIFO each one feeds.
 const tx_fifo_bk = u8(0)
