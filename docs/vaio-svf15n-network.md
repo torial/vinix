@@ -1155,3 +1155,6 @@ old release one, so the join is a Terminal line (`join NAME`; fallback `join-bar
   and `inet.v`; in the release tree `inet.v` takes it from netcore, so they cannot differ.
 - Mutants: 45 mutant lines were added for this work; the groups tagged data (31), post (11) and parse (8) are all killed on `vaio-join` (the data count was 28 of 31 until two
   invalid target texts were corrected and one equivalent mutant was replaced by a test of the real defect).
+- Full mutant coverage (2026-12-07): the single 168-mutant run hit its 100-minute limit after 75, so the rest ran in groups
+  (tx, assoc, the untagged ones by name; data, post and parse had run earlier). Union of all runs: every one of the 168 is killed.
+  The only INVALID was `a timed-out frame frees its slot (tx)` (it named a variable the transmit refactor removed); repaired.
