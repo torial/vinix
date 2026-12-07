@@ -698,3 +698,44 @@ idle and radio parts were not run because Settings could not open the device.
   Verified: 5 tests, 4 mutants (all killed), kernel compiled, string present in the
   built kernel, QEMU boot reaches the desktop. The log line is glue and was compiled
   but not run before hardware.
+
+### Ninth run (test9, 2026-12-06): Settings lists and rescans networks on silicon
+
+Result of the hardware run (photos from the owner). Confirmed:
+
+- `ls -l /dev/wlan0` = `crw-rw-rw- 1 root root`, `id` = `uid=1000(sean)`. The `0o666`
+  node mode was the cause of "Permission denied" (see the correction above).
+- Settings > Wi-Fi lists 5 networks (`Torial` -32 dBm, `Torial` -46 dBm,
+  `DIRECT-Na99-TS8200series` -49 dBm, two `<Hidden network>` at -53 and -75 dBm), all
+  "Secured", all `ch 1`. The tray popover reads "Wi-Fi: on, 5 networks nearby". The ioctls
+  0x5700 (status) and 0x5707 (networks) therefore work on the card, and the desktop
+  validator accepted the 1552-byte list.
+- Pressing Scan shows "Scanning" / "Searching for wireless networks...", then a new list
+  with different RSSI values (`Torial` -35, `<Hidden>` -35, `Torial` -52, `DIRECT` -66,
+  `<Hidden>` -76): a second scan on the already-running firmware works through
+  0x5706, and the screen did not freeze.
+- Boot-time scan: 13 channels, 1698 ms, aborted 0, 6 PHY info, 6 frames, 6 kept, 5 networks,
+  `card up in 2786 ms` (the same ~2.7 s as runs 6 and 7).
+
+The per-channel line, verbatim:
+`1:5/6 2:1/0 3:0/0 ... 14:0/0; other numbers 0/0; 1 beacon(s) named a channel other than the one they were heard on`.
+
+What it says: 5 frames were received on channel 1 and 1 on channel 2; all 6 beacons name
+channel 1. So the table is not misfiling frames from other channels: the single frame
+received on channel 2 is a channel-1 beacon (adjacent-channel leakage from the strongest
+access point, which is at -32 dBm), correctly filed under the channel it names.
+Channels 3..14 received nothing at all. Two explanations remain and this run cannot
+separate them: (a) nothing else transmits on 2.4 GHz at the owner's location, or (b) the
+card does not receive on channels other than 1 and 2. A control is needed: a phone hotspot
+fixed to channel 6 or 11 (or the owner's Windows Wi-Fi list on the same machine, which
+shows which channels are occupied). If the hotspot is not heard, the receive path or the
+channel tuning is the next suspect.
+
+Not covered by the photos (not claimed): the idle ~3 minute rescan, the radio off/on
+cycle. Settings scans do not write to the boot log: `report_scan` runs only during
+bring-up (`platform_amd64.v`), so the only per-scan evidence from Settings is the list on
+screen.
+
+Still not done before a PR: V-master full kernel build of the rebased branch, aarch64
+build, `tests/kernel-allocs`; the ISOs carry the old Settings, so the adapter reads
+"Broadcom BCM4378 wireless" until a desktop rebuild.
