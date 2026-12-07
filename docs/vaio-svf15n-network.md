@@ -739,3 +739,13 @@ screen.
 Still not done before a PR: V-master full kernel build of the rebased branch, aarch64
 build, `tests/kernel-allocs`; the ISOs carry the old Settings, so the adapter reads
 "Broadcom BCM4378 wireless" until a desktop rebuild.
+
+Control for the empty channels (owner, same session): a phone hotspot with "Maximize
+Compatibility" on was listed on channel 1; with it off and after a rescan it was listed on
+channel 6. So the card hears an access point on channel 6, which makes "the card cannot
+receive beyond channel 1" much less likely, and the empty channels 3..14 in the boot scan
+are most simply an empty neighbourhood. What this does not prove: the channel shown is the
+one the beacon declares (its DS element), and a strong beacon can also be heard on a
+neighbouring tuned channel, so it does not show that the card was tuned to channel 6 when
+it heard it. The per-channel line for a Settings scan is not logged (only the bring-up scan
+reports), so the heard-on counts for that scan were not captured.
