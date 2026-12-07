@@ -84,6 +84,8 @@ const mutants = [
 	Mutant{'a blocked radio is never noticed (review)', 'cmd.v', 'n.radio_blocked = !n.radio_enabled', 'n.radio_blocked = false'},
 	Mutant{'a blocked radio still reads as booting (review)', 'abi.v', 'if !v.radio || n.radio_blocked {', 'if !v.radio {'},
 	Mutant{'a blocked radio still reads as on (review)', 'abi.v', 'if v.radio && !n.radio_blocked {', 'if v.radio {'},
+	Mutant{'the station queues share the first ring', 'boot.v', 'u32(n.data_rings[q].bus >> 8))', 'u32(n.data_rings[0].bus >> 8))'},
+	Mutant{'the station queues are numbered one too high', 'boot.v', 'fh_mem_cbbc_queue(dqa_min_mgmt_queue + u32(q))', 'fh_mem_cbbc_queue(dqa_min_mgmt_queue + u32(q) + 1)'},
 	Mutant{'the supported rates are never captured', 'scan.v', '1, 50 { // supported rates, then extended supported rates', '200 { // supported rates, then extended supported rates'},
 	Mutant{'the extended supported rates element is ignored', 'scan.v', '1, 50 { // supported rates', '1 { // supported rates'},
 	Mutant{'the rate list is not capped at sixteen', 'scan.v', '\t\t\t\t\tif found.rate_count >= 16 { break }\n', ''},

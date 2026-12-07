@@ -179,6 +179,8 @@ pub mut:
 	chan_ok        bool // the SW section was read and its channel list parsed
 	chan_failure   Failure
 	aux_ring       Region
+	data_rings     [tx_data_queues]Region // station queues 5..8: descriptor rings (M4)
+	tx_bufs        Region                 // frame slots for the first station queue
 	large_bufs     Region
 	large_cur      u32
 	pend_group     u8

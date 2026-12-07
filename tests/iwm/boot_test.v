@@ -251,3 +251,40 @@ fn test_stale_firmware_in_sram_cannot_pass_for_a_finished_chunk() {
 	assert rig.nic.failure == .chunk_timeout
 	assert rig.nic.done_by_readback == 0
 }
+
+// ---- the station queues (M4): given to the card at start-up, carrying nothing yet ------
+
+fn test_the_four_station_queues_each_have_their_own_ring_inside_the_pool() {
+	mut rig := new_rig()
+	fw := boot_firmware(0)
+	assert rig.nic.boot(&fw, .init)
+	r := rig.card.regs
+	pool_end := rig.card.pool_bus + rig.card.pool_bytes
+	mut starts := []u64{}
+	for q in 0 .. tx_data_queues {
+		base := u64(r[fh_mem_cbbc_queue(dqa_min_mgmt_queue + u32(q)) / 4]) << 8
+		assert base != 0, 'queue ${dqa_min_mgmt_queue + u32(q)} was never given a ring'
+		assert base % 256 == 0
+		assert base >= rig.card.pool_bus && base + u64(tx_ring_count) * u64(tfd_bytes) <= pool_end
+		assert base == rig.nic.data_rings[q].bus
+		starts << base
+	}
+	// The command queue's and the auxiliary queue's rings are theirs alone, and no two rings,
+	// and no ring and the frame slots, overlap.
+	starts << rig.nic.tx_desc.bus
+	starts << rig.nic.aux_ring.bus
+	ring_bytes := u64(tx_ring_count) * u64(tfd_bytes)
+	for i in 0 .. starts.len {
+		for j in i + 1 .. starts.len {
+			assert starts[i] + ring_bytes <= starts[j] || starts[j] + ring_bytes <= starts[i], 'rings ${i} and ${j} overlap'
+		}
+		assert starts[i] + ring_bytes <= rig.nic.tx_bufs.bus || rig.nic.tx_bufs.bus + rig.nic.tx_bufs.bytes <= starts[i]
+	}
+	assert rig.nic.tx_bufs.bus >= rig.card.pool_bus && rig.nic.tx_bufs.bus + rig.nic.tx_bufs.bytes <= pool_end
+	assert rig.nic.tx_bufs.bytes == u64(tx_frame_slots) * tx_slot_bytes
+	// Nothing was sent on them: giving the card a ring is not using it.
+	for q in 0 .. tx_data_queues { assert rig.card.q_next[dqa_min_mgmt_queue + u32(q)] == 0 }
+	// The rings the earlier milestones depend on are where they were.
+	assert r[fh_mem_cbbc_queue(9) / 4] == u32(rig.nic.tx_desc.bus >> 8)
+	assert r[fh_mem_cbbc_queue(aux_queue_dqa) / 4] == u32(rig.nic.aux_ring.bus >> 8)
+}

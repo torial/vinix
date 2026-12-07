@@ -30,6 +30,12 @@ fn (mut n Nic) prepare_memory() bool {
 	// too large for a slot.
 	n.aux_ring = n.pool.carve(u64(tx_ring_count) * u64(tfd_bytes), 256) or { return n.fail(.out_of_memory) }
 	n.large_bufs = n.pool.carve(u64(large_cmd_buffers) * large_cmd_bytes, 256) or { return n.fail(.out_of_memory) }
+	// M4: the station queues. Only the base addresses are given to the card here; nothing
+	// is sent on them until a join.
+	for q in 0 .. tx_data_queues {
+		n.data_rings[q] = n.pool.carve(u64(tx_ring_count) * u64(tfd_bytes), 256) or { return n.fail(.out_of_memory) }
+	}
+	n.tx_bufs = n.pool.carve(u64(tx_frame_slots) * tx_slot_bytes, 256) or { return n.fail(.out_of_memory) }
 	for i in 0 .. rx_queue_size {
 		unsafe {
 			*(&u32(n.rx_desc.virt + u64(i) * 4)) = u32((n.rx_bufs.bus + u64(i) * rbuf_size) >> 8)
@@ -91,10 +97,12 @@ fn (mut n Nic) nic_tx_init() bool {
 	if !n.nic_lock() { return n.fail(.nic_lock_timeout) }
 	n.prph_write(scd_txfact, 0)
 	n.wr(fh_kw_mem_addr, u32(n.kw.bus >> 4))
-	// The command queue and the auxiliary queue have rings; data queues come with
-	// association (M4).
+	// The command queue, the auxiliary queue and the four station queues have rings.
 	n.wr(fh_mem_cbbc_queue(n.cmd_queue), u32(n.tx_desc.bus >> 8))
 	n.wr(fh_mem_cbbc_queue(aux_queue_dqa), u32(n.aux_ring.bus >> 8))
+	for q in 0 .. tx_data_queues {
+		n.wr(fh_mem_cbbc_queue(dqa_min_mgmt_queue + u32(q)), u32(n.data_rings[q].bus >> 8))
+	}
 	ok := n.prph_set(scd_gp_ctrl, scd_gp_ctrl_auto_active_mode | scd_gp_ctrl_enable_31_queues)
 	n.nic_unlock()
 	if !ok { return n.fail(.nic_lock_timeout) }

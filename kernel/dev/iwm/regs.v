@@ -400,3 +400,17 @@ const mgmt_fixed_bytes = 12 // timestamp 8, interval 2, capability 2
 const scan_networks_max = 32
 const chan_slots = 15 // histogram slots: channel 1..14, and slot 0 for any other number
 const scan_deadline_ms = 15000
+
+// ---- Transmit queues for a station (M4) -------------------------------------------
+// The reference driver (OpenBSD iwm) uses one queue per access category in the DQA
+// layout, queues 5 to 8, and management frames use the first (best effort). It sends no
+// SCD_QUEUE_CFG for them: every ring's base is written before the firmware starts, and the
+// station entry's tfd_queue_msk names the queues.
+const dqa_min_mgmt_queue = u32(5)
+const tx_data_queues = 4
+// Frames in flight on a station queue. The hardware ring is 256 entries and wraps there;
+// the host keeps at most this many on the air at once, so a slot is the index modulo this.
+const tx_frame_slots = 32
+// One slot: the command header, the TX command and a frame (an 802.11 header, LLC/SNAP and an
+// Ethernet payload of up to 1500 bytes) with room to spare.
+const tx_slot_bytes = 2048
