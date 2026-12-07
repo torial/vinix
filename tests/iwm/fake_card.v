@@ -119,6 +119,17 @@ mut:
 	binding_short   bool  // the binding answer carries no status at all
 	te_status       u32   // what the time event answers in its status word (the reference accepts 0)
 	te_short        bool  // the time event answer is shorter than its layout
+	// M4 transmit: what the card does with a frame on a station queue.
+	dw_bc_table     bool = true // the scheduler byte count is in dwords (the real image's flags, which the fixture copies, include DW_BC_TABLE)
+	tx_frames       [][]u8 // each frame as it goes on the air (header without padding, then payload)
+	tx_cmds         [][]u8 // and the 56-byte TX command it came with
+	tx_status       u16 = 1 // the status word of the answer: 1 is success
+	tx_failure_frame u8     // attempts reported unacknowledged
+	tx_no_answer    bool
+	tx_two_frames   bool // the answer claims an aggregate of two frames
+	tx_resp_twice   bool
+	tx_resp_wrong_queue bool
+	tx_resp_origin_bit  bool // dress the answer with the firmware-origin bit
 	// The radio: frames heard during a scan, in the order they arrive. They are
 	// held until the host has posted receive buffers, as the card's FIFO would.
 	air             []AirFrame
@@ -409,6 +420,10 @@ fn (mut c FakeCard) doorbell(value u32) {
 		idx := c.q_next[q]
 		c.q_next[q] = (idx + 1) & u32(tx_ring_count - 1)
 		tfd := ring + u64(idx) * u64(tfd_bytes)
+		if q >= 5 && q <= 8 {
+			c.take_tx(q, idx, tfd, table)
+			continue
+		}
 		meta := c.read_word(tfd)
 		if (meta >> 24) & 0x1f != 1 {
 			c.reject('slot ${idx}: descriptor has ${(meta >> 24) & 0x1f} buffers, want 1')
@@ -629,7 +644,11 @@ fn (mut c FakeCard) respond(code u8, group u8, idx u8, q u8, body []u8) {
 				fifos := [u8(1), 0, 2, 3]
 				ok = body[1] == 0 && body[2] == 0 && body[5] == 0 && body[6] == fifos[int(body[3]) - 5] && body[7] != 0
 				ok = ok && c.wrptr_seen & (u32(1) << body[3]) != 0
-				if ok { c.station_queues |= u32(1) << body[3] }
+				if ok {
+					c.station_queues |= u32(1) << body[3]
+					// The firmware, not the host, switches the queue on in the scheduler.
+					c.prph[scd_queue_status_bits(u32(body[3])) & 0x000fffff] |= u32(1) << scd_queue_stts_pos_active
+				}
 			} else {
 				ok = false
 			}
@@ -918,3 +937,153 @@ fn (mut c FakeCard) respond_ap_station(code u8, idx u8, q u8, flags u8, body []u
 	put32(p.data, 0, c.add_sta_status)
 	c.answer(code, idx, q, flags, p)
 }
+
+// ---- frames sent by the host on a station queue --------------------------------------
+
+// A frame handed to queue 5..8. Every check below is typed from the reference's iwm_tx (OpenBSD),
+// not from the driver's constants: the descriptor's buffers (the first exactly sixteen bytes, the
+// second the rest of the command, an optional third the payload), the command header, the TX
+// command's fields, the 802.11 header's padding, and the scheduler's byte count for exactly this
+// frame. A frame that breaks one is rejected and not "sent". That the real firmware checks the
+// same things is not established.
+fn (mut c FakeCard) take_tx(q u32, idx u32, tfd u64, table u64) {
+	meta := c.read_word(tfd)
+	ntbs := (meta >> 24) & 0x1f
+	if ntbs < 2 || ntbs > 3 {
+		c.reject('queue ${q} slot ${idx}: ${ntbs} buffers, want 2 or 3')
+		return
+	}
+	mut tb_bus := [3]u64{}
+	mut tb_len := [3]u32{}
+	for i in 0 .. int(ntbs) {
+		at := tfd + u64(4 + 6 * i)
+		lo := c.read_word(at)
+		hi_n_len := u32(unsafe { *(&u16(c.virt(at + 4))) })
+		tb_len[i] = hi_n_len >> 4
+		tb_bus[i] = u64(lo) | (u64(hi_n_len & 0xf) << 32)
+		if tb_len[i] == 0 || tb_bus[i] < c.pool_bus || tb_bus[i] + u64(tb_len[i]) > c.pool_bus + c.pool_bytes {
+			c.reject('queue ${q} slot ${idx}: buffer ${i} (${tb_bus[i]:x} +${tb_len[i]}) lies outside the DMA pool')
+			return
+		}
+	}
+	if tb_len[0] != 16 {
+		c.reject('queue ${q} slot ${idx}: first buffer is ${tb_len[0]} bytes, want 16')
+		return
+	}
+	if tb_bus[1] != tb_bus[0] + 16 {
+		c.reject('queue ${q} slot ${idx}: second buffer does not continue the first')
+		return
+	}
+	cmd := unsafe { &u8(c.virt(tb_bus[0])) }
+	if unsafe { cmd[0] } != 0x1c || u32(unsafe { cmd[2] }) != idx || u32(unsafe { cmd[3] }) != q {
+		c.reject('queue ${q} slot ${idx}: command header says code ${unsafe { cmd[0] }} index ${unsafe { cmd[2] }} queue ${unsafe { cmd[3] }}')
+		return
+	}
+	mut tx := []u8{len: 56}
+	for i in 0 .. 56 { tx[i] = unsafe { cmd[4 + i] } }
+	region := int(tb_len[0] + tb_len[1]) - 60 // the 802.11 header and its padding
+	if region < 24 || region > 36 || region % 4 != 0 {
+		c.reject('queue ${q} slot ${idx}: header region is ${region} bytes (want 24..36 and a multiple of 4)')
+		return
+	}
+	hdr := unsafe { &u8(c.virt(tb_bus[0] + 60)) }
+	fc0 := unsafe { hdr[0] }
+	fc1 := unsafe { hdr[1] }
+	ftype := (fc0 >> 2) & 3
+	mut hdrlen := 24
+	if ftype == 2 && fc0 & 0x80 != 0 { hdrlen += 2 } // QoS data
+	if fc1 & 3 == 3 { hdrlen += 6 } // four addresses
+	pad := (4 - (hdrlen & 3)) & 3
+	if region != hdrlen + pad {
+		c.reject('queue ${q} slot ${idx}: header region ${region}, want ${hdrlen} + ${pad} padding')
+		return
+	}
+	flags := w32(tx, 4)
+	offload := w16(tx, 2)
+	padded := pad != 0
+	flag_pad := flags & (u32(1) << 20) != 0
+	offload_pad := offload & (u32(1) << 13) != 0
+	if padded != flag_pad || padded != offload_pad {
+		c.reject('queue ${q} slot ${idx}: padding ${pad} but flags ${flags:x} offload ${offload:x}')
+		return
+	}
+	payload := if ntbs == 3 { int(tb_len[2]) } else { 0 }
+	if int(w16(tx, 0)) != hdrlen + payload {
+		c.reject('queue ${q} slot ${idx}: TX command length ${w16(tx, 0)}, frame is ${hdrlen + payload}')
+		return
+	}
+	unicast := unsafe { hdr[4] } & 1 == 0
+	flag_ack := flags & (u32(1) << 3) != 0
+	if flag_ack != unicast || flags & (u32(1) << 12) == 0 || flags & (u32(1) << 13) == 0 {
+		c.reject('queue ${q} slot ${idx}: TX flags ${flags:x}, destination unicast: ${unicast}')
+		return
+	}
+	rate := w32(tx, 12)
+	ant := (rate >> 14) & 7
+	plcp := rate & 0xff
+	cck := rate & (u32(1) << 9) != 0
+	good_plcp := if cck { plcp in [u32(10), 20, 55, 110] } else { plcp in [u32(13), 15, 5, 7, 9, 11, 1, 3] }
+	if (ant != 1 && ant != 2) || !good_plcp || rate & ~u32(0x1c2ff) != 0 {
+		c.reject('queue ${q} slot ${idx}: rate_n_flags ${rate:x}')
+		return
+	}
+	scratch := u64(w32(tx, 44)) | (u64(tx[48]) << 32)
+	if tx[16] != 0 || scratch != tb_bus[0] + 4 + 8 || w32(tx, 40) != 0xffffffff || tx[49] != 3 {
+		c.reject('queue ${q} slot ${idx}: station ${tx[16]}, scratch ${scratch:x} (want ${tb_bus[0] + 12:x}), life ${w32(tx, 40):x}, rts retries ${tx[49]}')
+		return
+	}
+	if ftype == 0 {
+		subtype := fc0 >> 4
+		want_pm := if subtype == 0 || subtype == 2 { u32(3) } else { u32(2) }
+		if tx[51] != 8 || w16(tx, 52) != want_pm || tx[50] != 3 {
+			c.reject('queue ${q} slot ${idx}: management frame with TID ${tx[51]}, PM timeout ${w16(tx, 52)}, retries ${tx[50]}')
+			return
+		}
+	} else if tx[51] != 0 || w16(tx, 52) != 0 || tx[50] != 7 {
+		c.reject('queue ${q} slot ${idx}: data frame with TID ${tx[51]}, PM timeout ${w16(tx, 52)}, retries ${tx[50]}')
+		return
+	}
+	// The scheduler's count: the frame, 4 bytes of CRC and 4 of delimiter, in dwords when the
+	// firmware has the dword table, with station 0 on top. Written at the slot's index and, for
+	// the first 64 slots, again 256 entries further on.
+	mut want := u32(hdrlen + payload + 8)
+	if c.dw_bc_table { want = (want + 3) / 4 }
+	got := u32(unsafe { *(&u16(c.virt(table + u64(q) * u64(scd_bc_bytes_per_queue) + u64(idx) * 2))) })
+	if got != want {
+		c.reject('queue ${q} slot ${idx}: scheduler byte count ${got}, want ${want}')
+		return
+	}
+	if idx < 64 {
+		dup := u32(unsafe { *(&u16(c.virt(table + u64(q) * u64(scd_bc_bytes_per_queue) + u64(256 + idx) * 2))) })
+		if dup != want {
+			c.reject('queue ${q} slot ${idx}: duplicate byte count ${dup}, want ${want}')
+			return
+		}
+	}
+	if c.station_queues & (u32(1) << q) == 0 || !c.ap_sta {
+		c.reject('queue ${q} slot ${idx}: no station, or the queue was never enabled')
+		return
+	}
+	// The frame as it goes on the air: the header without its padding, then the payload.
+	mut frame := []u8{}
+	for i in 0 .. hdrlen { frame << unsafe { hdr[i] } }
+	if ntbs == 3 {
+		pl := unsafe { &u8(c.virt(tb_bus[2])) }
+		for i in 0 .. payload { frame << unsafe { pl[i] } }
+	}
+	c.tx_frames << frame
+	c.tx_cmds << tx
+	if c.tx_no_answer { return }
+	mut p := []u8{len: 44}
+	p[0] = if c.tx_two_frames { u8(2) } else { u8(1) }
+	p[3] = c.tx_failure_frame
+	put32(p.data, 4, rate)
+	put16(p.data, 36, c.tx_status)
+	p[38] = u8(idx)
+	p[39] = u8(q)
+	put32(p.data, 40, idx + 1)
+	rq := if c.tx_resp_wrong_queue { u8(q + 1) } else { u8(q) } | (if c.tx_resp_origin_bit { u8(0x80) } else { u8(0) })
+	c.deliver(0x1c, 0, u8(idx), rq, p)
+	if c.tx_resp_twice { c.deliver(0x1c, 0, u8(idx), rq, p) }
+}
+

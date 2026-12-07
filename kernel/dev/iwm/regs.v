@@ -454,3 +454,37 @@ const legacy_rate_by_index = [u8(2), 4, 11, 22, 12, 18, 24, 0, 36, 48, 0, 72, 0,
 const first_ofdm_rate = 4
 const last_legacy_rate = 15
 const rate_basic_bit = u8(0x80)
+
+// ---- Transmitting a frame (M4) --------------------------------------------------------
+// TX command layout (OpenBSD iwm_tx_cmd, API v6, 56 bytes): len 0, offload_assist 2, tx_flags 4,
+// scratch 8, rate_n_flags 12, sta_id 16, sec_ctl 17, initial_rate_index 18, key 20, life_time 40,
+// dram_lsb_ptr 44, dram_msb_ptr 48, rts_retry_limit 49, data_retry_limit 50, tid_tspec 51,
+// pm_frame_timeout 52. In the queue slot it follows the 4-byte command header and is followed by
+// the 802.11 header (padded to a multiple of 4), then the payload.
+const cmd_tx = u8(0x1c) // the TX command, and the code its response carries
+const notif_tx_resp = u8(0x1c)
+const notif_time_event = u8(0x2a)
+const tx_cmd_bytes = 56
+const tx_cmd_header_bytes = 4
+const tx_tb0_bytes = 16 // the first buffer of every frame: the reference's TB0_SIZE
+const tx_cmd_flg_ack = u32(1) << 3
+const tx_cmd_flg_mh_pad = u32(1) << 20
+const tx_offload_pad = u16(1) << 13
+const tx_life_time_infinite = u32(0xffffffff)
+const tx_rts_retry_limit = u8(3)
+const tx_mgmt_retry_limit = u8(3)
+const tx_data_retry_limit = u8(7)
+const tx_tid_mgmt = u8(8) // IWM_MAX_TID_COUNT: the TID the reference gives a management frame
+const tx_pm_timeout_assoc = u16(3)
+const tx_pm_timeout_mgmt = u16(2)
+const tx_resp_bytes = 44 // frame_count 1: the fixed part, one status, one starting sequence number
+const tx_resp_status_offset = 36
+const tx_status_mask = u32(0xff)
+const tx_status_success = u32(1)
+const tx_wait_ms = 100 // how long a frame is given to be answered
+const rate_mcs_cck_msk = u32(1) << 9
+const rate_mcs_ant_a_msk = u32(1) << 14
+const rate_mcs_ant_b_msk = u32(2) << 14
+// The rate's PLCP code by the reference's rate index (see legacy_rate_by_index); zero where the
+// slot is an HT rate.
+const plcp_by_index = [u8(10), 20, 55, 110, 13, 15, 5, 0, 7, 9, 0, 11, 0, 1, 0, 3]!

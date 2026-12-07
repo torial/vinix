@@ -131,5 +131,11 @@ pub mut:
 	te_id          u32
 	te_unique      u32
 	te_color       u32
-	complete       bool // steps 1 to 4 all succeeded: the firmware has a station for the access point
+	complete       bool // steps 1 to 5 all succeeded: the firmware has a station for the access point
+	tx_ridx        u32  // the rate index every frame is sent at (the access point's lowest basic rate)
+	// Time event notifications the firmware sent on its own: how many, and the latest action and
+	// status words, raw (the reference does not say which values mean "started" and "ended").
+	te_note_count  u32
+	te_note_action u32
+	te_note_status u32
 }

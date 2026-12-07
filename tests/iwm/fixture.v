@@ -164,3 +164,37 @@ fn counts_of(r &Rig, code u8) int {
 	return k
 }
 
+
+// Little-endian reads from a byte slice, for the card model and the tests that read what the
+// driver sent.
+fn w16(b []u8, at int) u32 { return u32(b[at]) | u32(b[at + 1]) << 8 }
+
+fn w32(b []u8, at int) u32 { return w16(b, at) | w16(b, at + 2) << 16 }
+
+// ---- joining, shared by the join and transmit tests ----
+
+fn ap_net(channel u16, last u8, rates []u8, interval u16) Network {
+	mut n := Network{}
+	b := bss(last)
+	for i in 0 .. 6 { n.bssid[i] = b[i] }
+	n.channel = channel
+	n.beacon_interval = interval
+	for i, r in rates { n.rates[i] = r }
+	n.rate_count = u8(rates.len)
+	for i, ch in 'guest'.bytes() { n.ssid[i] = ch }
+	n.ssid_len = 5
+	return n
+}
+
+// A typical 2.4 GHz access point: 1, 2, 5.5 and 11 Mb/s basic, the OFDM rates optional.
+const typical_rates = [u8(0x82), 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6c]
+
+
+
+fn joined_rig() (&Rig, int) {
+	mut rig := configured_rig()
+	before := rig.card.commands.len
+	net := ap_net(6, 7, typical_rates, 100)
+	assert rig.nic.join_contexts(&net), '${rig.nic.failure} ${rig.nic.join}'
+	return rig, before
+}

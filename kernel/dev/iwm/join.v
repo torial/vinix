@@ -192,6 +192,11 @@ fn (mut n Nic) enable_station_queues() bool {
 	for ac in 0 .. 4 {
 		if !n.enable_tx_queue(bss_sta_id, dqa_min_mgmt_queue + u32(ac), tid_non_qos, edca_fifo[ac]) { return false }
 	}
+	// Each queue's write pointer was set to slot 0 just before its command: the host's own
+	// cursor starts there too, with nothing in flight.
+	n.tx_cur = 0
+	n.tx_busy = 0
+	n.station_queue_ready = true
 	return true
 }
 
@@ -245,6 +250,9 @@ pub fn (mut n Nic) join_contexts(net &Network) bool {
 		return n.join_refuse(.join_target_invalid)
 	}
 	n.join = JoinReport{}
+	ridx := min_basic_ridx(net)
+	n.join.tx_ridx = u32(ridx)
+	n.tx_rate_n_flags = tx_rate_n_flags(ridx, n.tx_antennas())
 	// From the first command on, the firmware may hold state (a queue, a MAC context),
 	// whatever it answers: a second join needs the image restarted.
 	n.join_active = true
@@ -270,5 +278,17 @@ pub fn join_step_name(step u32) &char {
 		5 { c'access point station' }
 		6 { c'protecting time event' }
 		else { c'unknown step' }
+	}
+}
+
+// A time event notification (the firmware sent it on its own): timestamp 0, session 4, unique id
+// 8, id and colour 12, action 16, status 20. Only counted and kept raw: the reference ignores it,
+// and a log of when it came and what it said tells "the firmware never got onto the channel"
+// from "the access point ignored us".
+fn (mut n Nic) take_time_event(payload &u8, plen u32) {
+	n.join.te_note_count++
+	if plen >= 24 {
+		n.join.te_note_action = n.frame_word(payload, 16)
+		n.join.te_note_status = n.frame_word(payload, 20)
 	}
 }

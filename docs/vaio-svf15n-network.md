@@ -900,7 +900,7 @@ logs the raw answer; a refusal there is information about this, not a driver bug
 `DW_BC_TABLE` also means the scheduler's byte-count table may use a different entry format than the
 command queue's; the TX queue work must read how `update_sched` writes it before reusing it.
 
-### M4 TX queue design (2026-12-06; not implemented)
+### M4 TX queue design (2026-12-06; implemented the same day, see "Transmit path: implemented against the model" below)
 
 What exists: the command queue (id 0) has a 256-entry TFD ring, a 512-byte slot per entry, the scheduler's byte-count
 table (`update_sched`, which already honours `DW_BC_TABLE`) and a doorbell write (`hbus_targ_wrptr`). The auxiliary
@@ -986,3 +986,42 @@ tid 0 (`IWM_TID_NON_QOS`), the queue number, enable 1, aggregate 0, the access c
 6 background = 0, 7 video = 2, 8 voice = 3), window `frame_limit`, ssn 0. Everything else in the design stands. The join
 sequence therefore starts by enabling the four queues (one reported step), before the PHY context, so that the station's
 `tfd_queue_msk` names queues the firmware already knows.
+
+### Transmit path: implemented against the model (2026-12-06; branch `vaio-join`; not run on silicon)
+
+`kernel/dev/iwm/tx.v` sends one 802.11 frame at a time on queue 5 and waits for the firmware's answer. It is exercised by
+`tests/iwm/tx_test.v` (the fake card now models the TX queues) and by 19 mutants in `tests/iwm/mutants.v` (all killed;
+the TX mutants carry `(tx)` in their names, so `MUT_ONLY="(tx)"` runs just them).
+
+- **Entry point.** `Nic.tx_frame(frame, frame_len, hdr_len, kind) TxOutcome`, `kind` being management, association or data.
+  Outcomes: `acked`, `failed` (the firmware answered with a failure status), `timed_out` (no answer in 100 ms), `refused`
+  (turned away before anything was written: no completed join, queues not enabled, header length outside 24..32, frame
+  longer than a slot, slot still busy) and `fault` (the card stopped answering). `n.tx` counts each outcome and keeps the
+  last raw status.
+- **Slot layout** (32 slots on a 256-entry ring, slot = index mod 32): 4-byte command header (code 0x1c, index, queue),
+  56-byte TX command, 802.11 header padded to 4 bytes, payload. The descriptor has three buffers: 16 bytes (`tx_tb0_bytes`),
+  the rest of the command and header, then the payload. The scratch pointer is the slot's bus address + 4 + 8. The
+  scheduler entry is `sta << 12 | length` (length + CRC + delimiter, in dwords because this image has `DW_BC_TABLE`), written at
+  `idx` and, for `idx < 64`, again at `256 + idx`, as the reference does.
+- **Flags.** ACK for unicast frames, `BT_DIS`, `SEQ_CTL` (the firmware writes the sequence number), `MH_PAD` plus offload bit
+  13 when the header is not a multiple of 4. Management frames: tid 8, 3 retries, power-management timeout 2 (3 for
+  association). Data: tid 0, 7 retries. Life time is unlimited.
+- **Rate.** Every frame is sent at the access point's lowest basic rate (`min_basic_ridx`), CCK flag set below the first OFDM
+  rate, antenna A or B from the PHY configuration. No `LQ_CMD` is sent. Whether data frames then go out at an acceptable rate
+  is the open question for the first data run.
+- **Answer handling.** The TX answer (code 0x1c, 44 bytes) is routed by code before command matching. It completes the frame
+  only when it names queue 5, claims exactly one frame and carries the slot's index; the status is the 16-bit word at offset 36
+  and 1 means success. Anything else is counted (`malformed`, `stray`, `repeated`) and never completes a frame. A frame that
+  timed out keeps its slot (the firmware may still read it), so a late answer cannot be taken for a newer frame; the 33rd
+  frame in flight is refused instead of overwriting slot 0.
+- **Synchronous by design.** The NIC lock is held and the poll loop runs up to 100 ms per frame. That is enough for the
+  handshake (two management frames) and avoids a second interrupt-free completion path before the data path exists. The
+  data path (C5) will need to revisit it; the surface (`tx_frame` and `TxOutcome`) is what it would keep.
+- **Time event notifications** (code 0x2a) are counted and the latest action and status words kept raw
+  (`join.te_note_count/te_note_action/te_note_status`): whether the firmware must report the event started before a frame may be
+  sent (Linux waits, OpenBSD does not) is only settled by a run.
+
+Not in this step: authentication and association frames and parsing the answers, receiving, the Ethernet bridge, platform glue.
+Prediction for the secured network `Torial` (open-system auth then association): authentication status 0 (many access points
+answer even when they would refuse the association), association refused with a non-zero status. The two statuses must be logged
+separately.

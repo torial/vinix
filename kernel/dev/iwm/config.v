@@ -104,6 +104,11 @@ pub fn (mut n Nic) configure_regular() bool {
 	// A freshly booted image holds no contexts, whatever the last one did.
 	n.join = JoinReport{}
 	n.join_active = false
+	n.tx = TxReport{}
+	n.tx_cur = 0
+	n.tx_busy = 0
+	n.tx_wait_idx = 0xffffffff
+	n.station_queue_ready = false
 	if !n.config_step(n.send_tx_ant_config()) { return false } // 1
 	if !n.config_step(n.send_phy_db()) { return false } // 2
 	if !n.config_step(n.send_phy_config()) { return false } // 3

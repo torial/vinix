@@ -139,6 +139,16 @@ fn (mut n Nic) handle_frame(code u8, flags u8, idx u8, qid u8, payload &u8, plen
 			if n.scan.active { n.scan_iter_complete(payload, plen) } else { n.scan_idle_frames++ }
 			return false
 		}
+		notif_tx_resp {
+			// The answer to a frame sent on a station queue. It names the queue it came from and
+			// is matched by slot, never against the command in flight.
+			n.take_tx_response(idx, qid, payload, plen)
+			return false
+		}
+		notif_time_event {
+			n.take_time_event(payload, plen)
+			return false
+		}
 		notif_scan_offload_complete {
 			if n.scan.active {
 				n.scan_offload_complete(payload, plen)

@@ -191,6 +191,15 @@ pub mut:
 	cfg            ConfigReport
 	join           JoinReport
 	join_active    bool // a MAC context (and what hangs on it) may exist in the firmware
+	// M4 transmit: the next slot of station queue 5, the slots still waiting for their answer
+	// (bit per slot), the slot the caller is waiting on, and the rate every frame is sent at.
+	tx                  TxReport
+	tx_cur              u32
+	tx_busy             u32
+	tx_wait_idx         u32 = 0xffffffff
+	tx_wait_done        bool
+	tx_rate_n_flags     u32
+	station_queue_ready bool // the four station queues were enabled and their ring cursor is at 0
 	scan           ScanState
 	scan_idle_frames u32 // scan notifications that arrived while no scan ran
 	scan_capa      u32 // how many channels the firmware can scan in one request
