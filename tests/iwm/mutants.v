@@ -154,6 +154,11 @@ const mutants = [
 	Mutant{'the association request is sent as a plain management frame (assoc)', 'connect.v', 'mgmt_header_bytes, .association)', 'mgmt_header_bytes, .management)'},
 	Mutant{'acknowledged requests are not counted (assoc)', 'connect.v', '		if outcome == .acked { n.assoc.auth_acked++ }\n', ''},
 	Mutant{'answers are not read while an exchange waits (assoc)', 'cmd.v', '				n.take_join_mpdu(payload, plen)\n', ''},
+	Mutant{'an oversized name is accepted (parse)', 'abi.v', 'if length == 0 || length > 32 { return .invalid, 0, 0 }', 'if length == 0 { return .invalid, 0, 0 }'},
+	Mutant{'an empty name is accepted (parse)', 'abi.v', 'if length == 0 || length > 32 { return .invalid, 0, 0 }', 'if length > 32 { return .invalid, 0, 0 }'},
+	Mutant{'a control character in the name is accepted (parse)', 'abi.v', 'if ch < 0x20 || ch > 0x7e { return .invalid, 0, 0 }', ''},
+	Mutant{'the line end is kept in the name (parse)', 'abi.v', 'for end > 0 && (', 'for false && ('},
+	Mutant{'the secured network command is read as the open one (parse)', 'abi.v', '		command = .refusal_test\n', '		command = .open\n'},
 ]
 
 fn run_suite(root string, work string, mutate Mutant) (int, string) {

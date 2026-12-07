@@ -287,3 +287,34 @@ fn test_the_status_says_what_the_last_join_did_and_never_a_zero_for_unseen() {
 	st = status_words(rig3)
 	assert st[2] == 1 + u32(AssocResult.auth_unanswered) && st[3] == 0xffffffff && st[4] == 0xffffffff
 }
+
+fn parse_of(s string) (JoinCommand, string) {
+	b := s.bytes()
+	cmd, at, n := parse_join_command(b.data, u32(b.len))
+	return cmd, if cmd == .invalid { '' } else { s[int(at)..int(at + n)] }
+}
+
+fn test_a_line_written_to_the_device_names_one_command_and_one_network() {
+	lines := ['join Guest', 'join Guest\n', 'join Guest\r\n', 'join My Home Net', 'refusal-test Torial\n',
+		'join ' + 'a'.repeat(32)]
+	commands := [JoinCommand.open, .open, .open, .open, .refusal_test, .open]
+	names := ['Guest', 'Guest', 'Guest', 'My Home Net', 'Torial', 'a'.repeat(32)] // spaces belong to the name
+	for i, line in lines {
+		cmd, got := parse_of(line)
+		assert cmd == commands[i], 'command for ${line.bytes()}'
+		assert got == names[i], 'name for ${line.bytes()}'
+	}
+}
+
+fn test_a_line_that_names_nothing_clear_is_invalid_and_never_trimmed_to_fit() {
+	for line in ['', '\n', 'join', 'join ', 'join \n', 'joinGuest', 'Join Guest', 'join  ', 'connect Guest',
+		'refusal-test', 'refusal-test ', 'join ' + 'a'.repeat(33), 'join Gu\x01est', 'join Gu\x7fest',
+		'join Guest\nrefusal-test Torial', ' join Guest'] {
+		cmd, _ := parse_of(line)
+		// 'join  ' is a command with a one-space name: it is a name, not an error; every other line here is not.
+		if line == 'join  ' { continue }
+		assert cmd == .invalid, 'accepted: ${line.bytes()}'
+	}
+	cmd, name := parse_of('join  ')
+	assert cmd == .open && name == ' '
+}

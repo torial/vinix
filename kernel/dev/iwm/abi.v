@@ -149,3 +149,44 @@ fn (n &Nic) assoc_code() u32 {
 	if !n.assoc.attempted { return 0 }
 	return 1 + u32(n.assoc.result)
 }
+
+pub enum JoinCommand {
+	invalid
+	open         // "join NAME": an open network
+	refusal_test // "refusal-test NAME": a secured network, sent an open exchange to see it refused
+}
+
+fn text_starts_with(text &u8, len u32, word string) bool {
+	if len < u32(word.len) { return false }
+	for i in 0 .. word.len {
+		if unsafe { text[i] } != word[i] { return false }
+	}
+	return true
+}
+
+// A line written to /dev/wlan0: a command word, one space, then the network's name, up to 32
+// printable characters (spaces allowed), followed by any number of line ends. Returns the
+// command and where the name starts and how long it is. Anything else is `.invalid`: there is
+// no default command, and an empty or oversized name is never shortened to fit.
+pub fn parse_join_command(text &u8, len u32) (JoinCommand, u32, u32) {
+	mut end := len
+	for end > 0 && (unsafe { text[end - 1] } == 0x0a || unsafe { text[end - 1] } == 0x0d) { end-- }
+	mut command := JoinCommand.invalid
+	mut start := u32(0)
+	if text_starts_with(text, end, 'join ') {
+		command = .open
+		start = 5
+	} else if text_starts_with(text, end, 'refusal-test ') {
+		command = .refusal_test
+		start = 13
+	} else {
+		return .invalid, 0, 0
+	}
+	length := end - start
+	if length == 0 || length > 32 { return .invalid, 0, 0 }
+	for i in start .. end {
+		ch := unsafe { text[i] }
+		if ch < 0x20 || ch > 0x7e { return .invalid, 0, 0 }
+	}
+	return command, start, length
+}

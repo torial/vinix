@@ -621,6 +621,14 @@ fn join_request(arg voidptr) int {
 	ssid_len := card_nic.frame_word(unsafe { &data[0] }, 0)
 	pass_len := card_nic.frame_word(unsafe { &data[0] }, 4)
 	if ssid_len == 0 || ssid_len > 32 || pass_len > 63 || (pass_len != 0 && pass_len < 8) { return -22 }
+	return join_by_name(unsafe { &data[8] }, ssid_len, pass_len != 0)
+}
+
+// The join itself, for a request from the ioctl (a password was supplied: `with_password`) or from
+// a line written to the device (`refusal-test NAME` says so by name). The password is never used.
+// The request is refused, by name in the log, when the network's security is not what the caller
+// declared: an open network is joined, a secured one is only ever given the refusal test.
+fn join_by_name(ssid &u8, ssid_len u32, with_password bool) int {
 	if !card_up || !card_radio { return -100 }
 	if card_nic.scan.active { return -16 }
 	mut found := -1
@@ -629,13 +637,21 @@ fn join_request(arg voidptr) int {
 		if u32(net.ssid_len) != ssid_len { continue }
 		mut same := true
 		for k in 0 .. int(ssid_len) {
-			if net.ssid[k] != data[8 + k] { same = false }
+			if net.ssid[k] != unsafe { ssid[k] } { same = false }
 		}
 		if same && (found < 0 || net.rssi > card_nic.scan.networks[found].rssi) { found = i }
 	}
-	if found < 0 { return -2 }
+	if found < 0 {
+		C.kprintf(c'iwm: join refused: no network of that name was heard in the last scan (scan again from Settings, or reboot)\n')
+		return -2
+	}
 	card_join_net = card_nic.scan.networks[found]
-	if card_join_net.secure != (pass_len != 0) { return -22 }
+	if card_join_net.secure != with_password {
+		C.kprintf(c'iwm: join refused: that network is %s; %s\n',
+			if card_join_net.secure { c'secured' } else { c'open' },
+			if card_join_net.secure { c'ask for the refusal test with "refusal-test NAME"' } else { c'use "join NAME"' })
+		return -22
+	}
 	refusal_test := card_join_net.secure
 	mut name := [33]u8{}
 	printable_ssid(&card_join_net, &name[0])
@@ -684,9 +700,40 @@ fn (mut d WifiNode) read(_ voidptr, _ voidptr, _ u64, _ u64) ?i64 {
 	return none
 }
 
-fn (mut d WifiNode) write(_ voidptr, _ voidptr, _ u64, _ u64) ?i64 {
-	errno.set(errno.enotsup)
-	return none
+// A line written to the device joins a network by name. This exists so a build whose Settings
+// cannot join (the release image's) can still exercise the join from a Terminal, and so a join
+// can be asked for without the desktop: `echo "join NAME" > /dev/wlan0` for an open network,
+// `echo "refusal-test NAME" > /dev/wlan0` for a secured one (see join_by_name). The shell's
+// "write error" for the refusal test is expected: that answer is -95, "not supported". The result
+// is in /proc/bootlog, which is where to look.
+fn (mut d WifiNode) write(_ voidptr, buf voidptr, _ u64, count u64) ?i64 {
+	if count == 0 || count > 64 {
+		errno.set(errno.einval)
+		return none
+	}
+	mut text := [64]u8{}
+	unsafe { C.memcpy(&text[0], buf, count) }
+	command, start, length := parse_join_command(unsafe { &text[0] }, u32(count))
+	if command == .invalid {
+		C.kprintf(c'iwm: write to /dev/wlan0 refused: expected "join NAME" (open network) or "refusal-test NAME" (secured), one line\n')
+		errno.set(errno.einval)
+		return none
+	}
+	acpisync.acquire(card_gate, 0xffff)
+	defer { acpisync.signal(card_gate) }
+	if card_device == unsafe { nil } {
+		errno.set(errno.enodev)
+		return none
+	}
+	card_claim()
+	defer { card_release() }
+	if card_up { _ = card_nic.settle_scan() }
+	result := join_by_name(unsafe { &text[start] }, length, command == .refusal_test)
+	if result < 0 {
+		errno.set(u64(-result))
+		return none
+	}
+	return i64(count)
 }
 
 fn (mut d WifiNode) grow(_ voidptr, _ u64) ? {

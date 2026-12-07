@@ -1089,3 +1089,16 @@ status 0, association refused with a non-zero status (or the access point never 
 - **Not yet.** MAC context MODIFY with the id after association, `LQ_CMD`, the data path (receive into the network stack, transmit
   from it), carrier and DHCP. The first hardware run therefore tests the join chain, the transmit path and the association exchange,
   and nothing beyond.
+
+### Terminal trigger for the join (2026-12-06; for builds whose Settings cannot join)
+
+The release-based test image's desktop has no Join feature (its Wi-Fi client only reads status, toggles the radio and scans), so
+the Settings change above cannot ride on it. `/dev/wlan0` therefore also takes one written line:
+
+- `join NAME` joins an open network (the same path as the ioctl, `join_by_name`).
+- `refusal-test NAME` sends a secured network the open exchange and expects a refusal (the ioctl's password-less equivalent of
+  the refusal test). Naming the mode on the line keeps a mistyped `join` from sending an open exchange to a secured network: the
+  security is checked against the scan table and a mismatch is refused in the log with the command to use instead.
+- Anything else, an empty or over-long (more than 32) or non-printable name, is refused and logged; the name is never trimmed.
+  Spaces belong to the name. Trailing line ends are ignored. Parsing is `parse_join_command` (pure, tested).
+- The shell reports a "write error" for the refusal test: the driver answers -95 by design. The result is in `/proc/bootlog`.
