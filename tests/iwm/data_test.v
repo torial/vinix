@@ -507,6 +507,11 @@ fn test_stopping_lets_the_card_sleep_and_the_path_stop_taking_frames() {
 	assert !rig.nic.data.up && rig.nic.locks == 0 && !rig.card.nic_awake
 	rig.nic.data_stop() // twice is harmless
 	assert rig.nic.locks == 0
+	// ...including when something else holds the card awake: a second stop is not its release.
+	assert rig.nic.nic_lock()
+	rig.nic.data_stop()
+	assert rig.nic.locks == 1
+	rig.nic.nic_unlock()
 	assert send_eth(rig, eth_frame(bss(9), 0x0800, [u8(1)])) == .not_up
 	// Frames are stragglers again.
 	rig.card.ap_send_data(model_mac[..], bss(9), 0x0800, [u8(1)])
