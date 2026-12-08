@@ -412,6 +412,11 @@ pub fn (mut n Nic) poll_scan() bool {
 	if !n.scan.active { return false }
 	now := n.hw.clock(n.hw.cookie)
 	_ = n.poll_rx()
+	// A fatal interrupt can arrive with completion or while the final frames drain.
+	if n.rd(csr_int) & (int_bit_hw_err | int_bit_sw_err) != 0 {
+		n.scan.hw_error = true
+		return false
+	}
 	if n.scan.expired || n.scan.hw_error { return false } // nothing left to read; settle_scan finishes it
 	if n.scan.settle_until != 0 {
 		if now >= n.scan.settle_until {
@@ -425,10 +430,6 @@ pub fn (mut n Nic) poll_scan() bool {
 	if n.scan.iter_done || n.scan.offload_done {
 		n.scan.settle_until = now + u64(scan_settle_ms) * 1000000
 		return true
-	}
-	if n.rd(csr_int) & (int_bit_hw_err | int_bit_sw_err) != 0 {
-		n.scan.hw_error = true
-		return false
 	}
 	if now >= n.scan.deadline_ns {
 		n.scan.expired = true

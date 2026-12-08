@@ -534,6 +534,37 @@ fn test_a_card_error_during_a_scan_is_found_by_the_poll_and_failed_by_settling()
 	assert rig.nic.failure == .hardware_error
 }
 
+fn test_a_hardware_error_in_the_completion_poll_fails_the_scan() {
+	mut rig := configured_rig()
+	rig.card.no_scan_done = true
+	assert rig.nic.start_scan()
+	rig.card.deliver(notif_scan_iter_complete, 0, 0, rx_origin_firmware, [u8(1), 0, 0, 1])
+	rig.card.regs[csr_int / 4] |= int_bit_hw_err
+	assert !rig.nic.poll_scan()
+	assert rig.nic.scan.iter_done && rig.nic.scan.hw_error
+	assert rig.nic.scan.settle_until == 0
+	assert !rig.nic.settle_scan()
+	assert rig.nic.failure == .hardware_error && rig.nic.stage == .configured
+	assert rig.nic.wlan_state(WlanView{radio: true}) == wlan_state_fault
+}
+
+fn test_a_firmware_error_at_the_end_of_settling_fails_the_scan() {
+	mut rig := configured_rig()
+	rig.card.no_scan_done = true
+	assert rig.nic.start_scan()
+	rig.card.deliver(notif_scan_offload_complete, 0, 0, rx_origin_firmware, [u8(0), 0, 0, 0])
+	assert rig.nic.poll_scan()
+	assert rig.nic.scan.settle_until > rig.card.time
+	rig.card.time = rig.nic.scan.settle_until
+	rig.card.regs[csr_int / 4] |= int_bit_sw_err
+	assert !rig.nic.poll_scan()
+	assert rig.nic.scan.hw_error && rig.nic.scan.active
+	assert !rig.nic.settle_scan()
+	assert rig.nic.failure == .hardware_error && rig.nic.stage == .configured
+	assert !rig.nic.start_scan()
+	assert rig.nic.failure == .hardware_error && counts_of(rig, cmd_scan_request) == 1
+}
+
 // No scheduler poll runs between the previous scan's stragglers and the new request.
 fn test_stragglers_between_scans_reach_neither_the_table_nor_the_next_scans_completion() {
 	mut rig := configured_rig()
