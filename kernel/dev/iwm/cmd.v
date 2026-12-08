@@ -431,6 +431,7 @@ pub fn (mut n Nic) run_init_commands() bool {
 	if !n.read_nvm_mac() { return false }
 	if !n.read_channels() { return false }
 	n.radio_enabled = n.rd(csr_gp_cntrl) & gp_cntrl_hw_rf_kill_sw != 0
+	n.radio_blocked = !n.radio_enabled
 	if !n.radio_enabled { return true } // calibration needs the radio; the MAC is known
 	if !n.send_tx_ant_config() { return false }
 	if !n.send_phy_config() { return false }

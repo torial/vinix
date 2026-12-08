@@ -89,6 +89,8 @@ pub fn initialise() {
 		probe:    card_probe
 		remove:   card_remove
 		shutdown: card_shutdown
+		suspend:  card_suspend
+		resume:   card_resume
 	}) or {}
 }
 
@@ -450,6 +452,9 @@ fn bring_up() bool {
 		card_up = true
 		return true
 	}
+	if card_nic.radio_blocked {
+		C.kprintf(c'iwm: the hardware radio switch blocks the radio; the card is idle. Release the switch, then turn the radio on again (Settings, or the radio ioctl)\n')
+	}
 	card_nic.stop_device()
 	return false
 }
@@ -497,6 +502,27 @@ fn card_shutdown(mut dev devcore.Device) {
 	radio_off()
 	card_release()
 	acpisync.signal(card_gate)
+}
+
+// System sleep. The card loses power, so its firmware stops; the radio setting the user chose
+// (`card_radio`) is left alone by `radio_off` and decides whether the card is started again.
+// Without these two callbacks `pci_power_down_blocker` refuses every sleep while the card is bound,
+// including when the microcode is missing or the radio is off.
+fn card_suspend(mut dev devcore.Device) bool {
+	card_shutdown(mut dev)
+	return true
+}
+
+fn card_resume(mut dev devcore.Device) bool {
+	if card_device == unsafe { nil } { return true }
+	acpisync.acquire(card_gate, 0xffff)
+	card_claim()
+	if card_radio && !card_fw_missing && !card_up { _ = bring_up() }
+	card_release()
+	acpisync.signal(card_gate)
+	// A card that did not come back is reported by its status (a fault), not by failing the
+	// resume of the whole machine.
+	return true
 }
 
 fn card_remove(mut dev devcore.Device) {

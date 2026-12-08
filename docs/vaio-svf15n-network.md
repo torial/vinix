@@ -777,3 +777,43 @@ Radio toggle (owner, same session): Settings "Turn off" then "Turn on" works, an
 the list's signal strengths are refreshed. That confirms ioctl 0x5705 (radio) and the
 restart behind it on silicon. Not covered: the exact elapsed time of the restart, and
 whether the list is empty while the radio is off (not photographed).
+
+## Review of the first pull request (2026-12-08, commit `c0aed05d4`)
+
+A reviewer found four defects. All four were real and each was checked against the code. None was
+reachable in the hardware runs so far (the card was never put to sleep, the hardware switch was
+never blocked, and no scan has timed out on silicon).
+
+1. **No suspend or resume callback** (`platform_amd64.v`). `devcore.pci_power_down_blocker()`
+   (`kernel/devcore/pci_state.v`) refuses every system sleep while a bound PCI device's driver lacks
+   either callback, so a machine with a 7260 could neither suspend nor hibernate, even with the radio
+   off or the microcode missing. Now registered: `suspend` stops the card (the existing shutdown), and
+   `resume` starts it again from cold only if the user's radio setting (`card_radio`) is on and the
+   microcode is present. A card that does not come back is reported by its status (fault); it does not
+   fail the machine's resume. **Not run on silicon.** The glue cannot be compiled by the model tests, so
+   the automatic check is a text check in `tests/iwm/run.v` (`check_glue_seams`): it finds the driver
+   registration block (its `shutdown:` entry is the control: if that is not found the check refuses to
+   report) and fails if `suspend:` or `resume:` is missing. It was seen to fail on glue with either
+   removed, and to refuse when the control was removed.
+2. **Hardware radio switch blocked at start-up read as "booting" for ever.** `run_init_commands`
+   returns success with the radio disabled; `bring_up` then stopped the card, leaving the stage short
+   of `configured`, which the status reports as state 2. The desktop refuses radio control in state 2
+   and the poll skips a card that is not up, so only a reboot or a manual start ioctl recovered.
+   `Nic.radio_blocked` now records what the last start-up read; the status then says state 3 (ready)
+   with the radio flag 0 and no error, and the log says why. Settings' "Turn on" (ioctl 0x5705) starts
+   the card again, which succeeds once the switch is released (`boot` clears the flag). The driver
+   still does not notice the switch being released by itself: a person has to turn the radio on again.
+3. **An aborted scan's end report could be taken for the next scan's** and
+4. **a failed abort was recorded as a recoverable scan timeout** were fixed by the reviewer in
+   `89c244509` ("settle expired scans before starting another"): `settle_scan` keeps reading until the
+   scan reports its end (bounded to 1 s, then `scan_abort_timeout`, a broken-command-path failure
+   that refuses further scans until the radio is turned off and on), a scan that already reported its
+   end is not aborted, and a failed abort keeps its own failure. **Unconfirmed on silicon:** that this
+   firmware sends an end report after an abort. If it does not, the first timed-out scan needs a radio
+   restart, and the failure name says so.
+
+What this change added around items 3 and 4: the model's abort end report now survives a later scan
+request and arrives at its own time (before, a new request erased it, so a driver that did not wait
+passed the tests), a knob for an unanswered abort command (`no_abort_answer`), the tests in
+`tests/iwm/review_test.v`, and mutants tagged `(review)`. Items 1 and 2 are covered by the same
+tests and the text check above.

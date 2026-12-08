@@ -148,6 +148,7 @@ pub mut:
 	// Results.
 	sched_base_reg u32 // what the scheduler register says; compared with the alive notification
 	radio_enabled  bool // the radio switch allows transmitting (CSR_GP_CNTRL bit 27 set)
+	radio_blocked  bool // the last start-up read the switch as blocking the radio: the card is idle, not booting
 	nvm_bytes      u32
 	nvm_status     u16
 	mac            [6]u8

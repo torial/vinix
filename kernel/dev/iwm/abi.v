@@ -40,7 +40,7 @@ fn (f Failure) belongs_to_one_scan() bool {
 pub fn (n &Nic) wlan_state(v WlanView) u32 {
 	if v.firmware_missing { return wlan_state_chip }
 	if n.failure != .none && !n.failure.belongs_to_one_scan() { return wlan_state_fault }
-	if !v.radio { return wlan_state_ready } // initialised, radio switched off
+	if !v.radio || n.radio_blocked { return wlan_state_ready } // initialised, radio switched off (by the user or the hardware switch)
 	if n.stage != .configured && n.stage != .scanned { return wlan_state_booting }
 	return wlan_state_ready
 }
@@ -75,7 +75,7 @@ pub fn (n &Nic) pack_wlan_status(v WlanView, data &u8) {
 	store_word(data, 8, wlan_chip_id)
 	store_word(data, 12, u32(n.stage))
 	for i in 0 .. 6 { unsafe { data[32 + u32(i)] = n.mac[i] } }
-	store_word(data, 160, if v.radio { u32(1) } else { u32(0) })
+	store_word(data, 160, if v.radio && !n.radio_blocked { u32(1) } else { u32(0) })
 	store_word(data, 164, if n.scan.active { u32(1) } else { u32(0) })
 	store_word(data, 168, n.wlan_listed())
 	store_word(data, 172, u32(n.wlan_scan_error()))

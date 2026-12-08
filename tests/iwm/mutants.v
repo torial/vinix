@@ -75,6 +75,15 @@ const mutants = [
 	Mutant{'the per-channel count files a beacon under the channel it was heard on, not the one it names', 'scan.v', 'n.scan.chan_beacons[chan_slot(found.channel)]++', 'n.scan.chan_beacons[chan_slot(phy_channel)]++'},
 	Mutant{'the per-channel count says every kept beacon names a different channel', 'scan.v', 'if found.channel != phy_channel { n.scan.ds_differs++ }', 'n.scan.ds_differs++'},
 	Mutant{'the per-channel count sends a channel past 14 to a real slot', 'scan.v', 'channel <= 14 { int(channel) } else { 0 }', 'channel <= 14 { int(channel) } else { 14 }'},
+	Mutant{'an aborted scan is not waited for (review)', 'scan.v', 'for n.scan.abort_pending {', 'for false {'},
+	Mutant{'a scan that already ended is aborted and waited for (review)', 'scan.v', '\t\tif n.scan.offload_done { return n.fail(.scan_timeout) }\n', ''},
+	Mutant{'a failed abort is turned into a scan timeout (review)', 'scan.v', '\t\tif !aborted && n.failure.path_broken() { return false }\n', ''},
+	Mutant{'a lost end report is called a scan timeout (review)', 'scan.v', 'return n.fail(.scan_abort_timeout)', 'return n.fail(.scan_timeout)'},
+	Mutant{'the wait for the end report is a thousand times too long (review)', 'scan.v', 'const scan_abort_wait_ns = u64(1_000_000_000)', 'const scan_abort_wait_ns = u64(1_000_000_000_000)'},
+	Mutant{'a lost end report does not need a restart (review)', 'nvm.v', '|| f == .command_refused || f == .scan_abort_timeout', '|| f == .command_refused'},
+	Mutant{'a blocked radio is never noticed (review)', 'cmd.v', 'n.radio_blocked = !n.radio_enabled', 'n.radio_blocked = false'},
+	Mutant{'a blocked radio still reads as booting (review)', 'abi.v', 'if !v.radio || n.radio_blocked {', 'if !v.radio {'},
+	Mutant{'a blocked radio still reads as on (review)', 'abi.v', 'if v.radio && !n.radio_blocked {', 'if v.radio {'},
 ]
 
 fn run_suite(root string, work string, mutate Mutant) (int, string) {

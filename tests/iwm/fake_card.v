@@ -31,6 +31,8 @@ mut:
 
 struct PendingFrame {
 	code    u8
+	keep    bool // the end report of an aborted scan: a later scan request does not recall it
+	at      u64  // ... and it is deliverable from this time, whatever scan runs
 	payload []u8
 }
 
@@ -98,6 +100,7 @@ mut:
 	no_scan_answer  bool
 	no_scan_done    bool // the scan frames arrive but neither completion notification
 	no_abort_done   bool // the scan abort is answered but no completion is sent
+	no_abort_answer bool // the scan abort command is never answered
 	only_offload    bool // only the offload-complete notification, not the iteration one
 	refuse_phy_db   bool // answer PHY_DB with the failure flag
 	refuse_dqa      bool // answer the DQA switch with the failure flag (its code is 0, so fail_code cannot name it)
@@ -466,9 +469,14 @@ fn (mut c FakeCard) queue_notification(code u8, payload []u8) {
 // order. The card's FIFO holds the rest until the host posts more buffers, and
 // nothing is delivered before the scan's dwell time has passed.
 fn (mut c FakeCard) pump() {
-	if c.pending.len == 0 || c.time < c.scan_not_before { return }
+	if c.pending.len == 0 { return }
 	mut taken := 0
 	for taken < c.pending.len {
+		if c.pending[taken].keep {
+			if c.time < c.pending[taken].at { break }
+		} else if c.time < c.scan_not_before {
+			break
+		}
 		available := (c.regs[fh_rscsr_chnl0_wptr / 4] - c.rx_closed) & u32(rx_queue_size - 1)
 		if available == 0 { break }
 		p := c.pending[taken]
@@ -531,7 +539,8 @@ fn (mut c FakeCard) take_scan(body []u8) bool {
 }
 
 fn (mut c FakeCard) start_scan() {
-	c.pending = []
+	// Frames of an earlier scan are gone; the end report of one that was aborted is not.
+	c.pending = c.pending.filter(it.keep)
 	for f in c.air {
 		if f.channel !in c.scan_channels { continue }
 		if !f.no_phy { c.queue_notification(notif_rx_phy, c.phy_payload(f)) }
@@ -626,10 +635,10 @@ fn (mut c FakeCard) respond(code u8, group u8, idx u8, q u8, body []u8) {
 		cmd_scan_abort {
 			c.scan_aborts++
 			c.pending = []
+			if c.no_abort_answer { return }
 			c.answer(code, idx, q, flags, [u8(1), 0, 0, 0])
 			if !c.no_abort_done {
-				c.queue_notification(notif_scan_offload_complete, [u8(2), 0, 0, 0])
-				c.scan_not_before = c.time + 150_000_000
+				c.pending << PendingFrame{ code: notif_scan_offload_complete, keep: true, at: c.time + 150_000_000, payload: [u8(2), 0, 0, 0] }
 			}
 		}
 		else {
