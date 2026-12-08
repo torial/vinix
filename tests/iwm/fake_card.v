@@ -97,6 +97,7 @@ mut:
 	add_sta_status  u32 = 1 // what ADD_STA answers; 1 is success
 	no_scan_answer  bool
 	no_scan_done    bool // the scan frames arrive but neither completion notification
+	no_abort_done   bool // the scan abort is answered but no completion is sent
 	only_offload    bool // only the offload-complete notification, not the iteration one
 	refuse_phy_db   bool // answer PHY_DB with the failure flag
 	refuse_dqa      bool // answer the DQA switch with the failure flag (its code is 0, so fail_code cannot name it)
@@ -625,7 +626,11 @@ fn (mut c FakeCard) respond(code u8, group u8, idx u8, q u8, body []u8) {
 		cmd_scan_abort {
 			c.scan_aborts++
 			c.pending = []
-			c.answer(code, idx, q, flags, [])
+			c.answer(code, idx, q, flags, [u8(1), 0, 0, 0])
+			if !c.no_abort_done {
+				c.queue_notification(notif_scan_offload_complete, [u8(2), 0, 0, 0])
+				c.scan_not_before = c.time + 150_000_000
+			}
 		}
 		else {
 			c.answer(code, idx, q, cmd_flag_failed, [])

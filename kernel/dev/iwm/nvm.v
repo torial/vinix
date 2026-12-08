@@ -45,7 +45,7 @@ fn (mut n Nic) nvm_read(section u16, offset u16, length u16) ?u32 {
 // being wrong, which does not stop the card from being brought up.
 fn (f Failure) path_broken() bool {
 	return f == .command_timeout || f == .hardware_error || f == .nic_lock_timeout
-		|| f == .command_refused
+		|| f == .command_refused || f == .scan_abort_timeout
 }
 
 // The SW section: version, radio configuration, SKU and one flag word per

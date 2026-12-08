@@ -88,6 +88,7 @@ pub enum Failure {
 	scan_timeout       // a scan started but never reported completion
 	no_channel_list    // the NVM held no usable channel list, so there is nothing to scan
 	unsupported_firmware // this firmware needs a layout the driver does not implement
+	scan_abort_timeout // firmware never confirmed the scan stopped
 }
 
 // PCI COMMAND register bits the card needs. Memory decoding lets the CPU reach

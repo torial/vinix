@@ -64,6 +64,7 @@ pub mut:
 	deadline_ns     u64  // the clock reading after which the scan is given up
 	settle_until    u64  // completion seen: keep reading until this clock reading
 	expired         bool // the deadline passed; settle_scan will abort the scan
+	abort_pending   bool // waiting for offload completion with the scan inactive
 	hw_error        bool // the card flagged an error during the scan; settle_scan fails it
 	elapsed_ms      u32
 	aborted         bool // the deadline passed and the scan was stopped

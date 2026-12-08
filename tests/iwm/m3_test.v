@@ -487,7 +487,37 @@ fn test_polling_a_scan_that_ran_out_of_time_sends_nothing_and_settling_aborts_it
 	assert !rig.nic.settle_scan()
 	assert rig.nic.failure == .scan_timeout && !rig.nic.scan.active && rig.nic.scan.aborted
 	assert rig.card.scan_aborts == 1
+	assert rig.card.pending.len == 0 && rig.nic.scan_idle_frames == 1
 	assert rig.nic.locks == 0 && !rig.nic.pend_active
+}
+
+fn test_an_abort_preserves_errors_that_break_the_command_path() {
+	for failure in [Failure.command_timeout, .hardware_error, .nic_lock_timeout] {
+		mut rig := configured_rig()
+		rig.card.no_scan_done = true
+		assert rig.nic.start_scan()
+		rig.card.time += u64(scan_deadline_ms + 1) * 1000000
+		assert !rig.nic.poll_scan()
+		rig.card.no_responses = failure != .nic_lock_timeout
+		if failure == .hardware_error { rig.card.regs[csr_int / 4] |= int_bit_sw_err }
+		rig.card.never_clock = failure == .nic_lock_timeout
+		assert !rig.nic.settle_scan()
+		assert rig.nic.failure == failure, 'expected ${failure}, got ${rig.nic.failure}'
+		assert !rig.nic.scan.active
+		assert rig.nic.wlan_state(WlanView{radio: true}) == wlan_state_fault
+		assert !rig.nic.start_scan()
+		assert rig.nic.failure == failure && counts_of(rig, cmd_scan_request) == 1
+	}
+}
+
+fn test_a_scan_cannot_restart_if_the_abort_was_never_confirmed() {
+	mut rig := configured_rig()
+	rig.card.no_scan_done = true
+	rig.card.no_abort_done = true
+	assert !rig.nic.run_scan()
+	assert rig.nic.failure == .scan_abort_timeout && rig.nic.failure.path_broken() && !rig.nic.scan.active
+	assert !rig.nic.start_scan()
+	assert counts_of(rig, cmd_scan_request) == 1
 }
 
 fn test_a_card_error_during_a_scan_is_found_by_the_poll_and_failed_by_settling() {
@@ -504,8 +534,7 @@ fn test_a_card_error_during_a_scan_is_found_by_the_poll_and_failed_by_settling()
 	assert rig.nic.failure == .hardware_error
 }
 
-// The attacker for "a straggler becomes a result": the previous scan's last beacon
-// and its completion notice arrive while nothing is scanning.
+// No scheduler poll runs between the previous scan's stragglers and the new request.
 fn test_stragglers_between_scans_reach_neither_the_table_nor_the_next_scans_completion() {
 	mut rig := configured_rig()
 	rig.card.air << air_beacon(bss(1), 'first', 1, 50, false)
@@ -514,12 +543,11 @@ fn test_stragglers_between_scans_reach_neither_the_table_nor_the_next_scans_comp
 	rig.card.deliver(notif_rx_phy, 0, 0, rx_origin_firmware, rig.card.phy_payload(AirFrame{ channel: 6, energy: 60 }))
 	rig.card.deliver(notif_rx_mpdu, 0, 0, rx_origin_firmware, rig.card.mpdu_payload(air_beacon(bss(9), 'ghost', 6, 40, false)))
 	rig.card.deliver(notif_scan_iter_complete, 0, 0, rx_origin_firmware, [u8(1), 1, 0, 13])
-	rig.nic.drain_rx(5)
-	assert rig.nic.scan_idle_frames == 3
-	assert rig.nic.scan.count == 1 && rig.nic.find_net(9) == -1
-	// The next scan must wait for its own completion, not take the stale one.
+	rig.card.deliver(notif_scan_offload_complete, 0, 0, rx_origin_firmware, [u8(0), 0, 0, 0])
 	rig.card.no_scan_done = true
 	assert rig.nic.start_scan()
+	assert rig.nic.scan_idle_frames == 4
+	assert rig.nic.scan.count == 0
 	assert !rig.nic.scan.iter_done && !rig.nic.scan.offload_done
 }
 

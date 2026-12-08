@@ -140,7 +140,12 @@ fn (mut n Nic) handle_frame(code u8, flags u8, idx u8, qid u8, payload &u8, plen
 			return false
 		}
 		notif_scan_offload_complete {
-			if n.scan.active { n.scan_offload_complete(payload, plen) } else { n.scan_idle_frames++ }
+			if n.scan.active {
+				n.scan_offload_complete(payload, plen)
+			} else {
+				n.scan.abort_pending = false
+				n.scan_idle_frames++
+			}
 			return false
 		}
 		else {}

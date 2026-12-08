@@ -363,17 +363,18 @@ fn (mut n Nic) scan_offload_complete(payload &u8, plen u32) {
 // How long to keep reading after the completion notification: frames that came
 // with it can still be behind it in the ring.
 const scan_settle_ms = 100
+const scan_abort_wait_ns = u64(1_000_000_000)
 
 // Begin one passive scan over every usable channel. Returns false (with the
 // failure set) if the card cannot scan now, there was no channel list, or the
 // request was refused. A later scan may follow an earlier one: the stage may be
 // configured or scanned.
 pub fn (mut n Nic) start_scan() bool {
-	if n.stage != .configured && n.stage != .scanned { return n.fail(.response_malformed) }
-	if n.scan.active { return n.fail(.response_malformed) }
 	// A card that raised an error or stopped answering stays that way until it is
 	// restarted; anything else (a timed-out scan, say) is per scan.
 	if n.failure.path_broken() { return false }
+	if n.stage != .configured && n.stage != .scanned { return n.fail(.response_malformed) }
+	if n.scan.active { return n.fail(.response_malformed) }
 	n.failure = .none
 	if !n.chan_ok { return n.fail(.no_channel_list) }
 	// One channel entry per channel the firmware says it can scan; the probe
@@ -384,6 +385,8 @@ pub fn (mut n Nic) start_scan() bool {
 	mut req := [scan_request_max_bytes]u8{}
 	count := n.build_scan_request(&req[0], slots)
 	if count == 0 { return n.fail(.no_channel_list) }
+	// A previous scan's notifications may still be queued when the next ioctl arrives.
+	_ = n.poll_rx()
 	unsafe { C.memset(voidptr(&n.scan), 0, sizeof(ScanState)) }
 	n.scan.active = true
 	n.scan.requested = u32(count)
@@ -446,11 +449,24 @@ pub fn (mut n Nic) settle_scan() bool {
 		return n.fail(.hardware_error)
 	}
 	if n.scan.expired {
-		// Stop the scan so the card is left in a known state. Best effort.
 		n.scan.active = false
-		n.scan.aborted = true
 		n.scan.elapsed_ms = u32((now - n.scan.started_ns) / 1000000)
-		_ = n.send_cmd(cmd_scan_abort, unsafe { nil }, 0)
+		if n.scan.offload_done { return n.fail(.scan_timeout) }
+		// The abort command can answer before the firmware reports completion.
+		// Keep discarding scan frames until the terminal offload notification.
+		n.scan.abort_pending = true
+		defer { n.scan.abort_pending = false }
+		aborted := n.send_cmd(cmd_scan_abort, unsafe { nil }, 0)
+		if !aborted && n.failure.path_broken() { return false }
+		deadline := n.hw.clock(n.hw.cookie) + scan_abort_wait_ns
+		for n.scan.abort_pending {
+			_ = n.poll_rx()
+			if n.rd(csr_int) & (int_bit_hw_err | int_bit_sw_err) != 0 { return n.fail(.hardware_error) }
+			if !n.scan.abort_pending { break }
+			if n.hw.clock(n.hw.cookie) >= deadline { return n.fail(.scan_abort_timeout) }
+			n.delay(1000)
+		}
+		n.scan.aborted = aborted
 		return n.fail(.scan_timeout)
 	}
 	return true

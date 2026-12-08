@@ -127,7 +127,8 @@ fn failure_name(f Failure) &char {
 		.response_malformed { c'an answer from the firmware made no sense' }
 		.nvm_invalid { c'the NVM data was not usable (bad status, or an implausible MAC)' }
 		.calib_timeout { c'the INIT firmware never reported calibration complete' }
-		.scan_timeout { c'the scan never reported completion within its deadline (it was aborted)' }
+		.scan_timeout { c'the scan never reported completion within its deadline' }
+		.scan_abort_timeout { c'firmware did not report completion after the scan abort' }
 		.no_channel_list { c'the NVM gave no usable channel list, so there was nothing to scan' }
 		.unsupported_firmware { c'this firmware needs a queue layout the driver does not implement' }
 	}
@@ -426,6 +427,7 @@ fn card_probe(mut dev devcore.Device) bool {
 		acpisync.signal(card_gate)
 		return true
 	}
+	card_fw_missing = false
 	C.kprintf(c'iwm: hardware revision %08llx; starting INIT firmware\n', u64(bus_read(unsafe { nil },
 		csr_hw_rev)))
 	_ = bring_up()
