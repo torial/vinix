@@ -1227,6 +1227,25 @@ built by cherry-pick; the review commits that master already holds were left out
   `card_net_attached = true` and `card_lease.clear()` after every `= false`; it failed on glue with a `clear` removed and refused to
   report on glue with no such assignments. The glue itself (locks, kprintf) is compiled only by the kernel build, and has not run on silicon.
 
+## test12: the address logging on the release tree (2026-12-08; image `vinix-vaio-test12.iso`)
+
+The hardware images are built from the release tree (`vinix-vaio-rel`, branch `vaio-net-rel`, commit `1bf68a700`), not from
+`vaio-join`: it is the base test11 ran on. Only the address logging was ported to it (`lease.v`, the glue, `inet.configuration_owned`,
+the lease test, the 11 lease mutants and the text seam check), so test12 differs from test11 by that one change and a difference in
+join or data-path behaviour would be attributable to something else. Not ported, on purpose: the review fixes (scan abort wait,
+radio-switch state, suspend and resume).
+
+- **What differs from `vaio-join`.** The release tree's stack has no static-versus-DHCP flag, so its log line says `address` and
+  claims neither; on `vaio-join` it says `DHCP lease` or `static address`. Its driver id for this card is 8 (no i219 driver there), 9 on
+  `vaio-join`. `tests/iwm/run.v` there has only the lease seam check, not the suspend/resume one.
+- **Checks.** iwm tests 11/11 (one test file fewer than `vaio-join`: no review test there); all 11 lease mutants killed; the seam check
+  failed on glue with a `card_lease.clear()` removed; kernel build rc=0 with the new strings present; the kernel inside the ISO is
+  byte-identical to the build (sha256 `eddb46cf...`); QEMU boot reached "starting the desktop". QEMU has no Wi-Fi card, so none of
+  the new code ran there. ISO sha256 `326acbb3...`.
+- **Image contents.** `curl`, `wget`, `ip`, `ping` and `nc` are in the guest image (`/usr/bin/curl`, `/usr/bin/wget`, `/bin/ping`).
+  Whether TLS works (certificates) was not checked. Test sheet: `TEST-SHEET-test12.md` beside the ISO.
+- **Not verified.** The new glue on silicon; web fetches over Wi-Fi; two interfaces at once.
+
 ## Review of the first pull request (2026-12-08, commit `c0aed05d4`)
 
 A reviewer found four defects. All four were real and each was checked against the code. None was
