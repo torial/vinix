@@ -1218,9 +1218,11 @@ built by cherry-pick; the review commits that master already holds were left out
   asks the stack at that moment, with three distinct wordings: `not asked (the network stack does not hold this interface)`,
   `none yet, asked for N ms`, and the lease. The seen-after time is an upper bound (the lease is noticed at the next half-second
   check). The stack's DHCP trace API (`pending_dhcp_trace`) is specific to the Realtek driver, so the iwm driver reads the stack's
-  configuration instead; it cannot say how many DHCP packets were exchanged. Locks: `card_lease_lock`, then the stack's lock (released
+  configuration instead (`inet.configuration_owned`, which checks under the stack's lock that this driver holds the interface, so
+  an address belonging to another driver that took the stack is never reported as ours; the report then says `not ours`, and a
+  lease seen earlier and gone now says `LOST`); it cannot say how many DHCP packets were exchanged. Locks: `card_lease_lock`, then the stack's lock (released
   again), then `card_lock`; the stack is never asked with `card_lock` held.
-- **Checks.** `lease_test.v` uses literal times; 8 mutants tagged `(lease)` are all killed (one survivor was a missing test, one an
+- **Checks.** `lease_test.v` uses literal times; 11 mutants tagged `(lease)` are all killed (one survivor was a missing test, one an
   equivalent mutant that was replaced). A text check in `tests/iwm/run.v` requires `card_lease.start(` after every
   `card_net_attached = true` and `card_lease.clear()` after every `= false`; it failed on glue with a `clear` removed and refused to
   report on glue with no such assignments. The glue itself (locks, kprintf) is compiled only by the kernel build, and has not run on silicon.
