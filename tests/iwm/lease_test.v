@@ -83,3 +83,15 @@ fn test_starting_again_without_taking_back_first_arms_the_warning_again() {
 	assert w.observe(false, u64(49_999_999_999)) == .nothing
 	assert w.observe(false, u64(50_000_000_000)) == .still_none
 }
+
+fn test_a_reading_older_than_the_start_neither_warns_nor_wraps() {
+	mut w := LeaseWatch{}
+	w.start(u64(30_000_000_000))
+	// a clock reading taken just before a restart (another CPU started the watch in between)
+	assert w.observe(false, u64(29_000_000_000)) == .nothing
+	assert w.waited_ms(u64(29_000_000_000)) == 0
+	assert w.waited_ms(u64(30_000_000_000)) == 0
+	assert w.waited_ms(u64(32_500_000_000)) == 2500
+	mut idle := LeaseWatch{}
+	assert idle.waited_ms(u64(90_000_000_000)) == 0 // never started: not "90 s of waiting"
+}

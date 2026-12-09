@@ -553,6 +553,16 @@ pub fn configuration(address &u32, netmask &u32, gateway &u32, dns &[3]u32) bool
 	return ret != 0
 }
 
+// As `configuration`, but only if `driver` holds the interface, decided under the same lock as the
+// answer. Returns (held, configured): `held` false means another driver (or none) holds the stack
+// and nothing was read, which differs from a held interface that has no address yet.
+pub fn configuration_owned(driver int, address &u32, netmask &u32, gateway &u32, dns &[3]u32) (bool, bool) {
+	net_lock.acquire()
+	defer { net_lock.release() }
+	if C.vinix_net_owner() != driver { return false, false }
+	return true, unsafe { C.vinix_net_config(address, netmask, gateway, &dns[0]) } != 0
+}
+
 // The hardware address and MTU of the network interface, once a driver has
 // attached one.
 pub fn link_info(mac &[6]u8, mtu &u32) bool {

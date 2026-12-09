@@ -214,6 +214,9 @@ const mutants = [
 	Mutant{'the delay to the lease is read in microseconds (lease)', 'lease.v', '(w.leased_ns - w.started_ns) / 1_000_000', '(w.leased_ns - w.started_ns) / 1_000'},
 	Mutant{'a second join keeps the first one\'s warning (lease)', 'lease.v', '\tw.started_ns = now\n\tw.leased_ns = 0\n\tw.warned = false\n', '\tw.started_ns = now\n\tw.leased_ns = 0\n'},
 	Mutant{'taking the interface back leaves it marked leased (lease)', 'lease.v', '\tw.state = .not_asked\n', '\tw.state = .leased\n'},
+	Mutant{'a clock reading older than the start fires the warning (lease)', 'lease.v', 'now >= w.started_ns && now - w.started_ns >= lease_warn_ns', 'now - w.started_ns >= lease_warn_ns'},
+	Mutant{'a clock reading older than the start wraps the waited time (lease)', 'lease.v', 'if w.state == .not_asked || now < w.started_ns { return 0 }', 'if w.state == .not_asked { return 0 }'},
+	Mutant{'a watch never started counts the time since boot as waiting (lease)', 'lease.v', 'if w.state == .not_asked || now < w.started_ns { return 0 }', 'if now < w.started_ns { return 0 }'},
 ]
 
 fn run_suite(root string, work string, mutate Mutant) (int, string) {

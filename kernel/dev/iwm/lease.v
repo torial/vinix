@@ -76,11 +76,18 @@ pub fn (mut w LeaseWatch) observe(have bool, now u64) LeaseEvent {
 		w.leased_ns = now
 		return .obtained
 	}
-	if !w.warned && now - w.started_ns >= lease_warn_ns {
+	if !w.warned && now >= w.started_ns && now - w.started_ns >= lease_warn_ns {
 		w.warned = true
 		return .still_none
 	}
 	return .nothing
+}
+
+// Whole milliseconds since the interface was handed over, 0 if the watch is not running or `now`
+// is earlier than the start (a reading taken just before a restart must not wrap to a huge number).
+pub fn (w &LeaseWatch) waited_ms(now u64) u64 {
+	if w.state == .not_asked || now < w.started_ns { return 0 }
+	return (now - w.started_ns) / 1_000_000
 }
 
 // Whole milliseconds between the interface being handed over and the lease being seen. The lease

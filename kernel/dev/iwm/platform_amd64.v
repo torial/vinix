@@ -498,9 +498,11 @@ fn net_teardown() {
 	card_deliver.release()
 	if card_net_attached {
 		card_net_attached = false
+		card_lease_lock.acquire()
 		card_lock.acquire()
 		card_lease.clear()
 		card_lock.release()
+		card_lease_lock.release()
 		inet.detach_owned(inet.driver_iwm)
 		C.kprintf(c'iwm: detached from the network stack\n')
 	}
@@ -562,9 +564,11 @@ pub fn poll() {
 			if kind == fc_deauth { c'a deauthentication' } else { c'a disassociation' }, u64(reason))
 		if card_net_attached {
 			card_net_attached = false
+			card_lease_lock.acquire()
 			card_lock.acquire()
 			card_lease.clear()
 			card_lock.release()
+			card_lease_lock.release()
 			inet.detach_owned(inet.driver_iwm)
 		}
 	} else if deliver {
@@ -573,11 +577,13 @@ pub fn poll() {
 	if lease_due && !dropped { lease_check() }
 }
 
-// The stack's answer to "do you have an address for this interface?", into card_lease_cfg.
+// The stack's answer to "do you have an address for this interface?", into card_lease_cfg:
+// (held, configured). `held` is false when another driver holds the stack; the stack decides that
+// under its own lock, so an address that is not ours is never reported as ours.
 // Caller holds card_lease_lock and not card_lock.
-fn lease_ask() bool {
+fn lease_ask() (bool, bool) {
 	unsafe {
-		return inet.configuration(&card_lease_cfg.address, &card_lease_cfg.netmask,
+		return inet.configuration_owned(inet.driver_iwm, &card_lease_cfg.address, &card_lease_cfg.netmask,
 			&card_lease_cfg.gateway, &card_lease_cfg.dns)
 	}
 }
@@ -610,13 +616,22 @@ fn put_lease() {
 // seen yet: ask the stack and log the change once (lease.v decides when). One asker at a time.
 fn lease_check() {
 	if !card_lease_lock.test_and_acquire() { return }
-	have := lease_ask()
-	now := devcore.now_ns()
+	held, have := lease_ask()
 	card_lock.acquire()
-	event := card_lease.observe(have, now)
-	waited_ms := (now - card_lease.started_ns) / 1_000_000
+	now := devcore.now_ns() // read under the lock, so a start() in between cannot be later than it
+	mut event := LeaseEvent.nothing
+	if held {
+		event = card_lease.observe(have, now)
+	} else {
+		card_net_attached = false
+		card_lease.clear()
+	}
+	waited_ms := card_lease.waited_ms(now)
 	after_ms := card_lease.lease_after_ms()
 	card_lock.release()
+	if !held {
+		C.kprintf(c'iwm: another driver took over the network stack; this interface is no longer the one the stack uses\n')
+	}
 	match event {
 		.obtained {
 			C.kprintf(c'iwm: the stack has an address %llu ms after the link came up: ', after_ms)
@@ -830,18 +845,28 @@ fn report_lease() {
 	card_lease_lock.acquire()
 	card_lock.acquire()
 	attached := card_net_attached
-	started := card_lease.started_ns
+	had_lease := card_lease.state == .leased
 	after_ms := card_lease.lease_after_ms()
 	card_lock.release()
 	if !attached {
-		C.kprintf(c'iwm: address: not asked (the network stack does not hold this interface)\n')
-	} else if lease_ask() {
-		C.kprintf(c'iwm: address: ')
-		put_lease()
-		if after_ms != 0 { C.kprintf(c' (first seen %llu ms after the link came up)', after_ms) }
-		C.kprintf(c'\n')
+		C.kprintf(c'iwm: address: not asked (this driver has not handed the interface to the network stack)\n')
 	} else {
-		C.kprintf(c'iwm: address: none yet, asked for %llu ms\n', (devcore.now_ns() - started) / 1_000_000)
+		held, have := lease_ask()
+		card_lock.acquire()
+		waited_ms := card_lease.waited_ms(devcore.now_ns())
+		card_lock.release()
+		if !held {
+			C.kprintf(c'iwm: address: not ours (another driver holds the network stack; this driver\'s data path is still up)\n')
+		} else if have {
+			C.kprintf(c'iwm: address: ')
+			put_lease()
+			if after_ms != 0 { C.kprintf(c' (first seen %llu ms after the link came up)', after_ms) }
+			C.kprintf(c'\n')
+		} else if had_lease {
+			C.kprintf(c'iwm: address: LOST (a lease was seen %llu ms after the link came up; the stack now reports none)\n', after_ms)
+		} else {
+			C.kprintf(c'iwm: address: none yet, asked for %llu ms\n', waited_ms)
+		}
 	}
 	card_lease_lock.release()
 }
@@ -883,10 +908,12 @@ fn join_finish_net() {
 		C.kprintf(c'iwm: the network stack is held by driver %llu: taking it over\n', u64(previous))
 	}
 	if inet.attach(unsafe { &card_nic.mac }, inet.driver_iwm) {
-		card_net_attached = true
+		card_lease_lock.acquire()
 		card_lock.acquire()
 		card_lease.start(devcore.now_ns())
 		card_lock.release()
+		card_lease_lock.release()
+		card_net_attached = true
 		inet.set_link(inet.driver_iwm, true)
 		C.kprintf(c'iwm: attached to the network stack, link up, waiting for a DHCP lease\n')
 	} else {

@@ -109,7 +109,10 @@ fn check_lease_seam(text string, path string) {
 			continue
 		}
 		mut found := false
-		for j in i + 1 .. i + 5 {
+		// the watcher may be started just before the flag is raised (a report must never see the
+		// flag without a start time), or cleared just after it is dropped
+		lo := if i >= 4 { i - 4 } else { 0 }
+		for j in lo .. i + 5 {
 			if j < lines.len && lines[j].contains(want) { found = true }
 		}
 		if !found {
