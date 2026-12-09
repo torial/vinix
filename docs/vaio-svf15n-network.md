@@ -1158,3 +1158,83 @@ old release one, so the join is a Terminal line (`join NAME`; fallback `join-bar
 - Full mutant coverage (2026-12-07): the single 168-mutant run hit its 100-minute limit after 75, so the rest ran in groups
   (tx, assoc, the untagged ones by name; data, post and parse had run earlier). Union of all runs: every one of the 168 is killed.
   The only INVALID was `a timed-out frame frees its slot (tx)` (it named a variable the transmit refactor removed); repaired.
+
+### test11 on silicon (2026-12-08): the data path works; DHCP, DNS and IP traffic over Wi-Fi
+
+Read from five photos of the Vaio's screen (`/proc/bootlog` tail, `report`, `ip addr`, `ip route`, `ping`), open network
+`Torial-guest` (channel 1, -40 dBm). Times are the on-screen clock, 20:23 to 20:28.
+
+- **Join (`join Torial-guest`).** 6 of 6 join contexts, 0 refused. Authentication and association answered (status 0, capabilities
+  `1021`, id `c001`/1). After the association: 4 steps run, 0 refused; MAC context update sent with the beacon timing (interval 100,
+  DTIM period 1, waited 8 ms), keep-alive 25 s, time quota sent, `data path UP`. So the firmware accepted the MAC context MODIFY, the
+  power table and the quota command: that open question is closed.
+- **Stack.** `the network stack is held by driver 4: taking it over` (driver 4 is `rtl8169`, the wired NIC), then `attached to the
+  network stack, link up, waiting for a DHCP lease`.
+- **Counters (`report`, 20:24).** Transmit: 56 queued, 58 answered (all 58 acknowledged, 0 failed), 0 reaped unanswered, 0 refused.
+  The 58 are the 56 data frames plus the authentication and association request. So the firmware acknowledges lowest-rate data
+  without `LQ_CMD`: closed. Receive: 780 notifications = 211 data frames converted and taken by the stack (0 refused by it, 0
+  duplicates, 0 ring full) + 561 beacons + 8 data frames set aside (reason: our own frame sent back, which is the access point
+  relaying our broadcasts: expected). 211 + 561 + 8 = 780, so every notification is accounted for. The firmware delivers data
+  frames and broadcasts to the host: closed. 0 keep-alive frames were sent, as expected inside the 30 s idle limit.
+- **Addressing.** `ip addr` shows one interface, `eth0`, with MAC `0c:8b:fd:dd:58:56`. That is the card's MAC (the `INIT commands done:
+  MAC` line above), not the Realtek NIC's, so the stack's only interface is the Wi-Fi card. It holds `192.168.1.15/24` (`dynamic`,
+  broadcast `192.168.1.255`), and `ip route` has `default via 192.168.1.1 dev eth0`. A DHCP lease was therefore obtained through the
+  firmware. `ping www.google.com` resolved the name (216.239.38.120), so a DNS query was answered over the same interface.
+  The photos do not record whether the Ethernet cable was plugged in; with the stack taken over from driver 4 it makes no
+  difference to which interface carried the traffic.
+- **Not Wi-Fi faults.** Every `ping` stopped at `can't create raw socket: Socket type not supported`: Vinix has no raw (ICMP)
+  sockets, so `ping` cannot test any link yet. `ping -c 3 GATEWAY` was a typo for the gateway address (`bad address`).
+- **`join-bare` (second run, 20:28).** The card was brought up again (2034 ms) and the join ran: 6 of 6, `MAC context update SKIPPED
+  (join-bare), WITHOUT beacon timing` (beacon heard, waited 54 ms), 1 time event notification, attached, link up, waiting for a
+  DHCP lease. No `report` or `ip addr` was taken after it, so whether data flows without the MAC context update is not known.
+  Since the full join works, `join-bare` is now only a diagnostic.
+
+Not yet known after this run, in order of how much each blocks:
+
+1. **A TCP or HTTP transfer over Wi-Fi.** DNS and DHCP are small UDP exchanges. Large frames, TCP windows and sustained traffic
+   are unchecked (a tool such as `curl` or `wget` is needed in the guest; ICMP is not available).
+2. **DHCP is not logged by the driver.** The lease is visible only through `ip addr`; the `report` line should say the address,
+   or say that none was obtained (unknown, none and not yet asked need different words).
+3. **What happens on disconnect.** Whether the wired interface comes back when the data path ends, Wi-Fi alone as the only
+   interface policy (M6), auto-reconnect, and the deauthentication path on silicon are all unexercised.
+4. **Suspend/resume and the RF-kill switch** (merged in the first pull request) are still untested on silicon.
+
+## Review of the first pull request (2026-12-08, commit `c0aed05d4`)
+
+A reviewer found four defects. All four were real and each was checked against the code. None was
+reachable in the hardware runs so far (the card was never put to sleep, the hardware switch was
+never blocked, and no scan has timed out on silicon).
+
+1. **No suspend or resume callback** (`platform_amd64.v`). `devcore.pci_power_down_blocker()`
+   (`kernel/devcore/pci_state.v`) refuses every system sleep while a bound PCI device's driver lacks
+   either callback, so a machine with a 7260 could neither suspend nor hibernate, even with the radio
+   off or the microcode missing. Now registered: `suspend` stops the card (the existing shutdown), and
+   `resume` starts it again from cold only if the user's radio setting (`card_radio`) is on and the
+   microcode is present. A card that does not come back is reported by its status (fault); it does not
+   fail the machine's resume. **Not run on silicon.** The glue cannot be compiled by the model tests, so
+   the automatic check is a text check in `tests/iwm/run.v` (`check_glue_seams`): it finds the driver
+   registration block (its `shutdown:` entry is the control: if that is not found the check refuses to
+   report) and fails if `suspend:` or `resume:` is missing. It was seen to fail on glue with either
+   removed, and to refuse when the control was removed.
+2. **Hardware radio switch blocked at start-up read as "booting" for ever.** `run_init_commands`
+   returns success with the radio disabled; `bring_up` then stopped the card, leaving the stage short
+   of `configured`, which the status reports as state 2. The desktop refuses radio control in state 2
+   and the poll skips a card that is not up, so only a reboot or a manual start ioctl recovered.
+   `Nic.radio_blocked` now records what the last start-up read; the status then says state 3 (ready)
+   with the radio flag 0 and no error, and the log says why. Settings' "Turn on" (ioctl 0x5705) starts
+   the card again, which succeeds once the switch is released (`boot` clears the flag). The driver
+   still does not notice the switch being released by itself: a person has to turn the radio on again.
+3. **An aborted scan's end report could be taken for the next scan's** and
+4. **a failed abort was recorded as a recoverable scan timeout** were fixed by the reviewer in
+   `89c244509` ("settle expired scans before starting another"): `settle_scan` keeps reading until the
+   scan reports its end (bounded to 1 s, then `scan_abort_timeout`, a broken-command-path failure
+   that refuses further scans until the radio is turned off and on), a scan that already reported its
+   end is not aborted, and a failed abort keeps its own failure. **Unconfirmed on silicon:** that this
+   firmware sends an end report after an abort. If it does not, the first timed-out scan needs a radio
+   restart, and the failure name says so.
+
+What this change added around items 3 and 4: the model's abort end report now survives a later scan
+request and arrives at its own time (before, a new request erased it, so a driver that did not wait
+passed the tests), a knob for an unanswered abort command (`no_abort_answer`), the tests in
+`tests/iwm/review_test.v`, and mutants tagged `(review)`. Items 1 and 2 are covered by the same
+tests and the text check above.
