@@ -1129,12 +1129,12 @@ counters to `/proc/bootlog`; takes no name).
 - **Receive.** The poll converts each data frame into a 16-slot ring; the frames are handed to the stack after the card lock is
   released, because the stack answers some frames (ARP, TCP) by sending, which takes the lock again. Lock order: `card_deliver`,
   then the stack's lock, then `card_lock`. A frame stays in its slot until the stack has returned, so it cannot be overwritten.
-- **Stack attachment** (`platform_amd64.v`). The driver id is 8 (`driver_iwm`, send symbol `vinix_iwm_send`). Attaching happens after
+- **Stack attachment** (`platform_amd64.v`). The driver id is 9 on this branch (`driver_iwm`; it was 8 until the rebase onto master, where `driver_i219` took 8; send symbol `vinix_iwm_send`). Attaching happens after
   the join ioctl has released the card (it starts DHCP, whose first frame comes straight back into the send function). It takes
   over from any previous interface (the wired one) and logs the previous owner's number. A deauthentication or disassociation ends
   the data path in the poll, logs the reason and detaches. Scanning is refused (-16) while connected; Settings shows state 5.
 - **The card is kept awake** for as long as the data path is up (one NIC lock reference), so a send never waits for the hardware.
-- **What is not known.** Whether the firmware delivers data frames and broadcasts as modelled, whether it accepts the MAC context
+- **What was not known** (settled on silicon by test11, see "test11 on silicon" below, except DHCP logging, added after it). Whether the firmware delivers data frames and broadcasts as modelled, whether it accepts the MAC context
   MODIFY, power table and quota command, whether lowest-rate data without `LQ_CMD` is acknowledged, and whether DHCP completes.
   `join-bare` exists to separate the first of these from the rest; `report` shows every counter in one place.
 
@@ -1198,6 +1198,32 @@ Not yet known after this run, in order of how much each blocks:
 3. **What happens on disconnect.** Whether the wired interface comes back when the data path ends, Wi-Fi alone as the only
    interface policy (M6), auto-reconnect, and the deauthentication path on silicon are all unexercised.
 4. **Suspend/resume and the RF-kill switch** (merged in the first pull request) are still untested on silicon.
+
+### Rebase onto master and address logging (2026-12-09; branch `vaio-join`)
+
+`vaio-join` was rebased onto `origin/master` (`e25b50180`, the squash of the first pull request), 23 commits, as a new branch
+built by cherry-pick; the review commits that master already holds were left out (the old tip is kept as
+`vaio-join-backup-pre-rebase`). The driver and test files differ from the old branch only by the reviewer's later change
+(fatal interrupts are checked before a scan completes), by the order of two lists, and by this work.
+
+- **Driver id collision, found while resolving the rebase.** Master now defines `driver_i219 = 8` (`kernel/netcore/core.v`) and the
+  data path had `driver_iwm = 8`. A silent merge keeping both would have made the stack treat the Wi-Fi card as the i219 NIC
+  (the send function is chosen by id). `driver_iwm` is now 9, `inet.v` exports both, and the id is also listed among the drivers
+  that wait for carrier before DHCP starts (`driver != driver_iwm`). Nothing enforces distinct ids with a type; the ids are
+  assigned by hand in `core.v`, so a future driver must check the list there. The release tree (test11) still has 8 for the
+  iwm card: it has no `driver_i219`.
+- **Address logging** (`lease.v`, glue in `platform_amd64.v`). The driver asks the stack twice a second whether it has an address for
+  this interface and logs it once: `iwm: the stack has an address N ms after the link came up: DHCP lease A.B.C.D, netmask ..,
+  gateway .., DNS ..`. With no address after 20 s it logs one warning and keeps asking. `report` now begins with an address line that
+  asks the stack at that moment, with three distinct wordings: `not asked (the network stack does not hold this interface)`,
+  `none yet, asked for N ms`, and the lease. The seen-after time is an upper bound (the lease is noticed at the next half-second
+  check). The stack's DHCP trace API (`pending_dhcp_trace`) is specific to the Realtek driver, so the iwm driver reads the stack's
+  configuration instead; it cannot say how many DHCP packets were exchanged. Locks: `card_lease_lock`, then the stack's lock (released
+  again), then `card_lock`; the stack is never asked with `card_lock` held.
+- **Checks.** `lease_test.v` uses literal times; 8 mutants tagged `(lease)` are all killed (one survivor was a missing test, one an
+  equivalent mutant that was replaced). A text check in `tests/iwm/run.v` requires `card_lease.start(` after every
+  `card_net_attached = true` and `card_lease.clear()` after every `= false`; it failed on glue with a `clear` removed and refused to
+  report on glue with no such assignments. The glue itself (locks, kprintf) is compiled only by the kernel build, and has not run on silicon.
 
 ## Review of the first pull request (2026-12-08, commit `c0aed05d4`)
 
