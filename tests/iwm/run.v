@@ -85,4 +85,40 @@ fn check_glue_seams(root string) {
 			exit(1)
 		}
 	}
+	check_lease_seam(text, path)
+}
+
+// Seam: the address watcher (lease.v) must be started whenever the glue hands the interface to the
+// stack and cleared whenever it takes it back, or `report` would say "none yet" about an interface
+// the stack does not hold (or never ask about one it does). Each `card_net_attached = true` needs
+// `card_lease.start(` within the next 4 lines, each `= false` needs `card_lease.clear()` within
+// the next 4. The control is that both assignments exist at all: if neither is found the check is
+// looking at the wrong text, and says so.
+fn check_lease_seam(text string, path string) {
+	lines := text.split('\n')
+	mut sets := 0
+	mut clears := 0
+	for i, line in lines {
+		want := if line.trim_space() == 'card_net_attached = true' {
+			sets++
+			'card_lease.start('
+		} else if line.trim_space() == 'card_net_attached = false' {
+			clears++
+			'card_lease.clear()'
+		} else {
+			continue
+		}
+		mut found := false
+		for j in i + 1 .. i + 5 {
+			if j < lines.len && lines[j].contains(want) { found = true }
+		}
+		if !found {
+			eprintln('FAIL: ${path}:${i + 1}: `${line.trim_space()}` is not followed by `${want}` within 4 lines: the address watcher would disagree with the stack.')
+			exit(1)
+		}
+	}
+	if sets == 0 || clears == 0 {
+		eprintln('ERROR: found ${sets} places that hand the interface to the stack and ${clears} that take it back in ${path}; the lease seam check is not looking at them. Refusing to report a result.')
+		exit(2)
+	}
 }

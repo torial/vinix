@@ -57,6 +57,13 @@ __global (
 	card_net_attached   bool // this driver is the network stack's interface
 	card_attach_pending bool // a join succeeded: attach once the ioctl has let go of the card
 	card_send_busy      u32  // frames the stack offered while an ioctl held the card
+	// Whether the stack has an address for this interface (lease.v). card_lease is read and written
+	// under card_lock; the stack is asked under card_lease_lock and never with card_lock held (the
+	// stack sends under its own lock, which takes card_lock). Order: card_lease_lock, then the
+	// stack's lock (released again), then card_lock.
+	card_lease      LeaseWatch
+	card_lease_lock klock.Lock
+	card_lease_cfg  LeaseConfig // the stack's answer; a global so it stays off the heap
 	card_node WifiNode
 	card_box  &resource.Resource = unsafe { nil }
 )
@@ -491,6 +498,9 @@ fn net_teardown() {
 	card_deliver.release()
 	if card_net_attached {
 		card_net_attached = false
+		card_lock.acquire()
+		card_lease.clear()
+		card_lock.release()
 		inet.detach_owned(inet.driver_iwm)
 		C.kprintf(c'iwm: detached from the network stack\n')
 	}
@@ -528,6 +538,7 @@ pub fn poll() {
 	mut dropped := false
 	mut kind := u16(0)
 	mut reason := u16(0)
+	mut lease_due := false
 	if card_up && !card_busy {
 		if card_nic.data.up {
 			_ = card_nic.poll_rx()
@@ -544,17 +555,80 @@ pub fn poll() {
 			_ = card_nic.poll_rx()
 		}
 	}
+	lease_due = card_net_attached && card_lease.due(devcore.now_ns())
 	card_lock.release()
 	if dropped {
 		C.kprintf(c'iwm: the access point sent %s, reason %llu: the link is down\n',
 			if kind == fc_deauth { c'a deauthentication' } else { c'a disassociation' }, u64(reason))
 		if card_net_attached {
 			card_net_attached = false
+			card_lock.acquire()
+			card_lease.clear()
+			card_lock.release()
 			inet.detach_owned(inet.driver_iwm)
 		}
 	} else if deliver {
 		deliver_frames()
 	}
+	if lease_due && !dropped { lease_check() }
+}
+
+// The stack's answer to "do you have an address for this interface?", into card_lease_cfg.
+// Caller holds card_lease_lock and not card_lock.
+fn lease_ask() bool {
+	unsafe {
+		return inet.configuration(&card_lease_cfg.address, &card_lease_cfg.netmask,
+			&card_lease_cfg.gateway, &card_lease_cfg.dns)
+	}
+}
+
+fn put_ip(address u32) {
+	C.kprintf(c'%llu.%llu.%llu.%llu', u64(address & 0xff), u64((address >> 8) & 0xff),
+		u64((address >> 16) & 0xff), u64((address >> 24) & 0xff))
+}
+
+// The address, mask, gateway and servers the stack holds, as one line fragment (no newline).
+fn put_lease() {
+	C.kprintf(c'%s ', if inet.ipv4_uses_dhcp() { c'DHCP lease' } else { c'static address' })
+	put_ip(card_lease_cfg.address)
+	C.kprintf(c', netmask ')
+	put_ip(card_lease_cfg.netmask)
+	C.kprintf(c', gateway ')
+	put_ip(card_lease_cfg.gateway)
+	C.kprintf(c', DNS')
+	mut any := false
+	for i in 0 .. 3 {
+		if card_lease_cfg.dns[i] == 0 { continue }
+		C.kprintf(c' ')
+		put_ip(card_lease_cfg.dns[i])
+		any = true
+	}
+	if !any { C.kprintf(c' none') }
+}
+
+// Called by the poll, with no lock held, while the interface is the stack's and no lease was
+// seen yet: ask the stack and log the change once (lease.v decides when). One asker at a time.
+fn lease_check() {
+	if !card_lease_lock.test_and_acquire() { return }
+	have := lease_ask()
+	now := devcore.now_ns()
+	card_lock.acquire()
+	event := card_lease.observe(have, now)
+	waited_ms := (now - card_lease.started_ns) / 1_000_000
+	after_ms := card_lease.lease_after_ms()
+	card_lock.release()
+	match event {
+		.obtained {
+			C.kprintf(c'iwm: the stack has an address %llu ms after the link came up: ', after_ms)
+			put_lease()
+			C.kprintf(c'\n')
+		}
+		.still_none {
+			C.kprintf(c'iwm: no address from the stack %llu ms after the link came up; it is still asking (`report` shows the state). The access point may not be answering, or its answers may not be reaching the stack.\n', waited_ms)
+		}
+		.nothing {}
+	}
+	card_lease_lock.release()
 }
 
 // Hand the converted frames to the network stack, oldest first. One CPU at a time (the others
@@ -749,9 +823,33 @@ fn report_post(nic &Nic) {
 	}
 }
 
+// The address line of `report`: asks the stack now (the lease may have changed since the poll
+// last looked) and says which of the three cases it is. Not asked, asked without an answer, and
+// answered each have their own wording.
+fn report_lease() {
+	card_lease_lock.acquire()
+	card_lock.acquire()
+	attached := card_net_attached
+	started := card_lease.started_ns
+	after_ms := card_lease.lease_after_ms()
+	card_lock.release()
+	if !attached {
+		C.kprintf(c'iwm: address: not asked (the network stack does not hold this interface)\n')
+	} else if lease_ask() {
+		C.kprintf(c'iwm: address: ')
+		put_lease()
+		if after_ms != 0 { C.kprintf(c' (first seen %llu ms after the link came up)', after_ms) }
+		C.kprintf(c'\n')
+	} else {
+		C.kprintf(c'iwm: address: none yet, asked for %llu ms\n', (devcore.now_ns() - started) / 1_000_000)
+	}
+	card_lease_lock.release()
+}
+
 // The data path's counters, for the `report` command and a person asking "is it working?". Reads
 // them under the card lock, so a poll cannot change them half way.
 fn report_data() {
+	report_lease()
 	card_lock.acquire()
 	d := &card_nic.data
 	t := &card_nic.tx
@@ -786,6 +884,9 @@ fn join_finish_net() {
 	}
 	if inet.attach(unsafe { &card_nic.mac }, inet.driver_iwm) {
 		card_net_attached = true
+		card_lock.acquire()
+		card_lease.start(devcore.now_ns())
+		card_lock.release()
 		inet.set_link(inet.driver_iwm, true)
 		C.kprintf(c'iwm: attached to the network stack, link up, waiting for a DHCP lease\n')
 	} else {

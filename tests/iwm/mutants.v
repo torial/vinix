@@ -206,6 +206,14 @@ const mutants = [
 	Mutant{'a frame is sent with the data path down (data)', 'data.v', '	if !n.data.up {\n		n.data.tx_not_up++', '	if false {\n		n.data.tx_not_up++'},
 	Mutant{'traffic does not postpone the keep-alive (data)', 'data.v', '\tn.data.tx_queued++\n\tn.data.last_tx_ns = n.now_ns()', '\tn.data.tx_queued++'},
 	Mutant{'frames are taken as data while the path is down (data)', 'cmd.v', '} else if n.data.up {\n				n.take_data_mpdu', '} else if true {\n				n.take_data_mpdu'},
+	Mutant{'the address warning comes after 2 s, not 20 s (lease)', 'lease.v', 'const lease_warn_ns = u64(20_000_000_000)', 'const lease_warn_ns = u64(2_000_000_000)'},
+	Mutant{'the stack is asked on every poll (lease)', 'lease.v', 'const lease_check_ns = u64(500_000_000)', 'const lease_check_ns = u64(0)'},
+	Mutant{'the address warning repeats (lease)', 'lease.v', '\t\tw.warned = true\n', ''},
+	Mutant{'an answer for an interface never given to the stack counts as a lease (lease)', 'lease.v', '\tif w.state != .waiting { return .nothing }\n', ''},
+	Mutant{'a lease is asked for again after it was seen (lease)', 'lease.v', 'return w.state == .waiting && now >= w.next_check_ns', 'return w.state != .not_asked && now >= w.next_check_ns'},
+	Mutant{'the delay to the lease is read in microseconds (lease)', 'lease.v', '(w.leased_ns - w.started_ns) / 1_000_000', '(w.leased_ns - w.started_ns) / 1_000'},
+	Mutant{'a second join keeps the first one\'s warning (lease)', 'lease.v', '\tw.started_ns = now\n\tw.leased_ns = 0\n\tw.warned = false\n', '\tw.started_ns = now\n\tw.leased_ns = 0\n'},
+	Mutant{'taking the interface back leaves it marked leased (lease)', 'lease.v', '\tw.state = .not_asked\n', '\tw.state = .leased\n'},
 ]
 
 fn run_suite(root string, work string, mutate Mutant) (int, string) {
