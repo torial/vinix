@@ -13,6 +13,10 @@ Status: **plan only, nothing built.** Written before the stick arrives. Facts ma
   tries the versioned name first). The firmware is open source (`open-ath9k-htc-firmware`). Its licence has not been read
   here; do not commit the blob. Fetching it is a download that needs Sean's yes.
 
+- **Driver licence.** The `ath9k` files read for this plan (`hif_usb.c`, `htc_hst.c`, `wmi.c`, `htc_drv_main.c`, `hw.c`)
+  carry the ISC licence text (permission to use, copy, modify and distribute with the notice kept). Vinix is ISC too, so
+  a port can keep the Atheros copyright notice and stay under one licence. This was checked for those files only.
+
 ## What the Linux driver does (6.6)
 
 1. **Firmware load, no re-enumeration.** The device boots from ROM into a state that accepts firmware over endpoint 0.
