@@ -1246,6 +1246,33 @@ radio-switch state, suspend and resume).
   Whether TLS works (certificates) was not checked. Test sheet: `TEST-SHEET-test12.md` beside the ISO.
 - **Not verified.** The new glue on silicon; web fetches over Wi-Fi; two interfaces at once.
 
+### test12 hardware result (2026-12-09, Sony Vaio SVF15N190X, open AP "Torial-guest", channel 1)
+
+First run of the address logging on silicon. Source: Sean's photographs of the screen
+(not a captured log). Everything below is what was on screen.
+
+- `join`: 6 of 6 steps, associated (auth algorithm 0 seq 2 status 0; assoc status 0, id 1),
+  data path UP. The stack was held by driver 4 (`driver_rtl8169`, the wired NIC) and iwm took it over.
+- Lease line: "the stack has an address 7507 ms after the link came up: address 192.168.1.15,
+  netmask 255.255.255.0, gateway 192.168.1.1, DNS 45.90.28.223 45.90.30.223". `report`
+  repeats it ("first seen 7507 ms"), i.e. the stored value, not a re-measurement.
+- `ip addr`/`ip route`: eth0 (the stack's only non-loopback interface; MAC 0c:8b:fd:dd:58:56,
+  which I believe is an Intel OUI, unverified) 192.168.1.15/24, default via 192.168.1.1.
+- `ping`: "can't create raw socket: Socket type not supported", as predicted (no raw sockets).
+- `curl -sS -m 20 -I http://example.com`: HTTP/1.1 200 OK from Cloudflare; the Date header
+  matched the real time, so it is a live response. `wget -T 20 -O /dev/null http://example.com`: saved, 577 bytes.
+- Counters between the two `report`s (before vs after curl/wget): transmit 36 -> 258
+  answered, 0 failed; receive converted/taken by the stack 154 -> 1050, 0 refused by it.
+  The traffic therefore went through iwm. "7 data frame(s) set aside: our own frame sent
+  back 7" is identical in both reports while receive grew about 6x, so it is a startup
+  constant, not growing.
+
+Not shown / still open: HTTPS (curl https) and the optional sysfs step 8 were not
+photographed; Ethernet-replug was not tried. Known cosmetic nit: `report` prints
+"address: address ...". Open question: 7.5 s from link-up to address is slow for DHCP; the
+logging cannot say whether that is the DHCP server, a lost first DISCOVER, or the data path
+not yet passing broadcasts. Needs DHCP state-transition logging to answer.
+
 ## Review of the first pull request (2026-12-08, commit `c0aed05d4`)
 
 A reviewer found four defects. All four were real and each was checked against the code. None was
